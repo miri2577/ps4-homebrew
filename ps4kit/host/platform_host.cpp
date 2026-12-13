@@ -14,6 +14,7 @@
 
 #include <SDL2/SDL.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include <ctime>
 #include <deque>
 #include <string>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -30,6 +32,10 @@ namespace {
 
 SDL_Window *g_win = nullptr;
 SDL_GLContext g_gl = nullptr;
+// Software-Zeichenweg (PK_SOFT=1): Bildpuffer + SDL-Renderer statt GL
+std::vector<uint32_t> g_soft;
+SDL_Renderer *g_ren = nullptr;
+SDL_Texture *g_soft_tex = nullptr;
 std::string g_data, g_name = "app", g_assets;
 FILE *g_log = nullptr;
 bool g_quit = false;
@@ -98,11 +104,24 @@ void parse_script(const char *s) {
 void save_shot() {
     const char *base = getenv("PK_SHOT");
     if (!base) return;
+    char path[512];
+    if (!g_soft.empty()) {  // Software-Weg: Puffer direkt schreiben
+        snprintf(path, sizeof path, "%s.%02d.ppm", base, g_shot_no++);
+        FILE *f = fopen(path, "wb");
+        if (!f) return;
+        fprintf(f, "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
+        for (uint32_t c : g_soft) {
+            unsigned char rgb[3] = {(unsigned char)(c >> 16), (unsigned char)(c >> 8), (unsigned char)c};
+            fwrite(rgb, 1, 3, f);
+        }
+        fclose(f);
+        log("Bildschirmfoto %s", path);
+        return;
+    }
     int w, h;
     SDL_GL_GetDrawableSize(g_win, &w, &h);
     std::string px((size_t)w * h * 4, 0);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, &px[0]);
-    char path[512];
     snprintf(path, sizeof path, "%s.%02d.ppm", base, g_shot_no++);
     FILE *f = fopen(path, "wb");
     if (!f) return;
@@ -198,17 +217,32 @@ bool init(const AppInfo &info) {
         log("SDL_Init: %s", SDL_GetError());
         return false;
     }
+    const bool soft = getenv("PK_SOFT") && atoi(getenv("PK_SOFT")) != 0;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     int w = 1280, h = 720;
     if (const char *sz = getenv("PK_SIZE")) sscanf(sz, "%dx%d", &w, &h);
-    Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+    Uint32 flags = (soft ? 0 : SDL_WINDOW_OPENGL) | SDL_WINDOW_RESIZABLE;
     if (getenv("PK_HIDDEN")) flags |= SDL_WINDOW_HIDDEN;
     g_win = SDL_CreateWindow(info.name, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
     if (!g_win) {
         log("Fenster: %s", SDL_GetError());
         return false;
+    }
+    if (soft) {
+        g_soft.assign((size_t)SCREEN_W * SCREEN_H, 0xFF000000u);
+        g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
+        if (g_ren) g_soft_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                                  SCREEN_W, SCREEN_H);
+        if (!g_ren || !g_soft_tex) {
+            log("SDL-Renderer: %s", SDL_GetError());
+            return false;
+        }
+        log("%s gestartet (PC, Software-Zeichenweg)", info.name);
+        if (const char *s = getenv("PK_KEYS")) parse_script(s);
+        g_last = now();
+        return true;
     }
     g_gl = SDL_GL_CreateContext(g_win);
     if (!g_gl) {
@@ -223,6 +257,8 @@ bool init(const AppInfo &info) {
 }
 
 void shutdown() {
+    if (g_soft_tex) SDL_DestroyTexture(g_soft_tex);
+    if (g_ren) SDL_DestroyRenderer(g_ren);
     if (g_gl) SDL_GL_DeleteContext(g_gl);
     if (g_win) SDL_DestroyWindow(g_win);
     SDL_Quit();
@@ -242,11 +278,30 @@ uint32_t poll() {
 bool should_quit() { return g_quit; }
 
 void present() {
+    // PK_PERF=1: mittlere Arbeitszeit je Bild (ohne Warten) ins Log
+    static double perf_sum = 0, perf_max = 0;
+    static int perf_n = 0;
+    if (getenv("PK_PERF")) {
+        double work = (now() - g_last) * 1000;
+        perf_sum += work;
+        perf_max = std::max(perf_max, work);
+        if (++perf_n == 120) {
+            log("Leistung: %.1f ms je Bild im Mittel, max %.1f ms", perf_sum / perf_n, perf_max);
+            perf_sum = perf_max = 0;
+            perf_n = 0;
+        }
+    }
     if (g_shot_pending) {
         save_shot();
         g_shot_pending = false;
     }
-    SDL_GL_SwapWindow(g_win);
+    if (g_ren) {
+        SDL_UpdateTexture(g_soft_tex, nullptr, g_soft.data(), SCREEN_W * 4);
+        SDL_RenderCopy(g_ren, g_soft_tex, nullptr, nullptr);
+        SDL_RenderPresent(g_ren);
+    } else {
+        SDL_GL_SwapWindow(g_win);
+    }
     double el = now() - g_last;
     if (el < 1.0 / 60) SDL_Delay((Uint32)((1.0 / 60 - el) * 1000));
     g_last = now();
@@ -291,7 +346,16 @@ unsigned load_program(const char *vertex, const char *fragment) {
     return p;
 }
 
-void framebuffer_size(int &w, int &h) { SDL_GL_GetDrawableSize(g_win, &w, &h); }
+void framebuffer_size(int &w, int &h) {
+    if (g_ren) {
+        w = SCREEN_W;
+        h = SCREEN_H;
+        return;
+    }
+    SDL_GL_GetDrawableSize(g_win, &w, &h);
+}
+
+uint32_t *soft_framebuffer() { return g_soft.empty() ? nullptr : g_soft.data(); }
 
 std::string asset_path(const std::string &rel) { return g_assets + rel; }
 std::string data_path(const std::string &rel) { return g_data + rel; }
@@ -371,5 +435,61 @@ int keyboard(const std::string &title, std::string &text, KeyboardKind kind, boo
 }
 
 void notify(const std::string &text) { log("Benachrichtigung: %s", text.c_str()); }
+
+// --- Ton (SDL-Warteschlange; PK_MUTE=1 = stumm, aber im Echtzeittakt) ---------
+namespace {
+SDL_AudioDeviceID g_audio = 0;
+bool g_mute_clock = false;
+double g_mute_until = 0;  // virtuelle Ausgabe beim Stummschalten
+}  // namespace
+
+bool audio_open() {
+    if (g_audio || g_mute_clock) return true;
+    if (getenv("PK_MUTE") || SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        g_mute_clock = true;  // ohne Gerät: so tun, als liefe der Ton in Echtzeit
+        g_mute_until = now();
+        return true;
+    }
+    SDL_AudioSpec want{}, have{};
+    want.freq = AUDIO_RATE;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (!g_audio) {
+        g_mute_clock = true;
+        g_mute_until = now();
+        return true;
+    }
+    SDL_PauseAudioDevice(g_audio, 0);
+    return true;
+}
+
+void audio_write(const int16_t *frames, int count) {
+    if (g_mute_clock) {
+        double t = now();
+        if (g_mute_until < t) g_mute_until = t;
+        g_mute_until += count / (double)AUDIO_RATE;
+        while (g_mute_until - now() > 0.08) SDL_Delay(5);
+        return;
+    }
+    if (!g_audio) return;
+    SDL_QueueAudio(g_audio, frames, (Uint32)count * 4);
+    while (SDL_GetQueuedAudioSize(g_audio) > (Uint32)(AUDIO_RATE * 4 / 10)) SDL_Delay(5);
+}
+
+double audio_latency() {
+    if (g_mute_clock) {
+        double l = g_mute_until - now();
+        return l > 0 ? l : 0;
+    }
+    return g_audio ? SDL_GetQueuedAudioSize(g_audio) / (double)(AUDIO_RATE * 4) : 0;
+}
+
+void audio_close() {
+    if (g_audio) SDL_CloseAudioDevice(g_audio);
+    g_audio = 0;
+    g_mute_clock = false;
+}
 
 }  // namespace pk

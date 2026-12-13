@@ -71,6 +71,19 @@ enum KeyboardKind { KB_TEXT, KB_NUMBER, KB_URL, KB_MAIL };
 int keyboard(const std::string &title, std::string &text, KeyboardKind kind, bool password, int max_len,
              void (*redraw)(void *), void *ctx);
 
+// Software-Zeichenweg: Bildpuffer SCREEN_W x SCREEN_H, Pixel 0xAARRGGBB.
+// nullptr = GPU-Weg (Piglet/GLES). Die PS4-Fassung nimmt den Software-Weg,
+// wenn Piglet fehlt (Emulator) oder die Datei <data_dir>/software-render
+// existiert; die PC-Fassung mit PK_SOFT=1.
+uint32_t *soft_framebuffer();
+
+// Tonausgabe: Stereo, 16 Bit, 48 kHz. audio_write blockiert, bis Platz ist.
+constexpr int AUDIO_RATE = 48000;
+bool audio_open();
+void audio_write(const int16_t *frames, int count);
+double audio_latency();  // Sekunden, die noch in der Ausgabe stecken
+void audio_close();
+
 // Benachrichtigung oben rechts (PS4-Systembenachrichtigung, PC: Log).
 void notify(const std::string &text);
 

@@ -37,6 +37,10 @@ struct Point {
 };
 
 bool init();
+// Ganzer Bildschirm als deckender senkrechter Verlauf (oben -> unten).
+void fullscreen_gradient(const Color &top, const Color &bottom);
+// true = Software-Zeichenweg (CPU): teure Effekte sparsamer einsetzen.
+bool is_software();
 void begin(const Color &clear);
 void end();
 int draw_calls();

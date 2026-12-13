@@ -7,3 +7,4 @@ dist/
 *.oelf
 *.pkg
 pinlock/plugin/build/
+hiflix/tmdb.key

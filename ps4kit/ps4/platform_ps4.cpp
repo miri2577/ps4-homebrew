@@ -1,16 +1,20 @@
 // PS4-Variante der Plattformschicht.
 //
 // Grafik über Piglet (Sonys GLES2 im System) mit vorkompilierten
-// Systemshadern. Ablauf und Speicherwerte nach den OpenOrbis-Beispielen und
+// Systemshadern. Fehlt Piglet (Emulator wie shadPS4) oder liegt die Datei
+// <data_dir>/software-render vor, zeichnet gfx auf der CPU und die Bilder
+// gehen über sceVideoOut raus (wie bei OrbisMozi). Ablauf und Speicherwerte nach den OpenOrbis-Beispielen und
 // erprobten Homebrew-Projekten (Stremio PS4 / Jellyfin PS4, FW 11.02).
 #include "../src/gl.h"
 #include "../src/pk.h"
 
+#include <orbis/AudioOut.h>
 #include <orbis/CommonDialog.h>
 #include <orbis/ImeDialog.h>
 #include <orbis/Pad.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/UserService.h>
+#include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
 
 #include <cstdarg>
@@ -20,6 +24,7 @@
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
 
 // Tabelle der vorkompilierten Shader in libScePrecompiledShaders.
 struct PkPrecompiledShader {
@@ -57,6 +62,73 @@ int g_pad = -1;
 int g_user = -1;
 double g_last = 0;
 std::map<std::string, PkPrecompiledShader *> g_shaders;
+
+// Software-Weg: eigener Puffer im normalen Speicher (Mischen braucht Lesezugriffe,
+// die auf dem Grafikspeicher langsam wären), pro Bild in einen VideoOut-Puffer kopiert.
+constexpr int VO_BUFFERS = 2;
+constexpr size_t VO_STRIDE = 0x800000;  // 8 MB je Puffer (1920x1080x4 passt)
+std::vector<uint32_t> g_soft;
+int g_video = -1;
+OrbisKernelEqueue g_flip_queue;
+void *g_vo_buf[VO_BUFFERS] = {};
+int g_vo_back = 0;
+int64_t g_flip_id = 0;
+
+bool init_videoout() {
+    g_video = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
+    if (g_video < 0) {
+        log("sceVideoOutOpen 0x%08X", g_video);
+        return false;
+    }
+    if (sceKernelCreateEqueue(&g_flip_queue, "pk flip") < 0) return false;
+    sceVideoOutAddFlipEvent(g_flip_queue, g_video, nullptr);
+    const size_t total = VO_STRIDE * VO_BUFFERS;
+    off_t phys = 0;
+    void *mem = nullptr;
+    int rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), total, 0x200000, 3, &phys);
+    if (rc < 0) {
+        log("Direktspeicher für VideoOut 0x%08X", rc);
+        return false;
+    }
+    rc = sceKernelMapDirectMemory(&mem, total, 0x33, 0, phys, 0x200000);
+    if (rc < 0) {
+        log("Direktspeicher abbilden 0x%08X", rc);
+        return false;
+    }
+    memset(mem, 0, total);
+    for (int i = 0; i < VO_BUFFERS; i++) g_vo_buf[i] = (char *)mem + (size_t)i * VO_STRIDE;
+    OrbisVideoOutBufferAttribute attr;
+    memset(&attr, 0, sizeof attr);
+    // 0x80000000 = A8R8G8B8 sRGB, Kachelung 1 = linear, Pitch in Pixeln
+    sceVideoOutSetBufferAttribute(&attr, 0x80000000, 1, 0, SCREEN_W, SCREEN_H, SCREEN_W);
+    rc = sceVideoOutRegisterBuffers(g_video, 0, g_vo_buf, VO_BUFFERS, &attr);
+    if (rc < 0) {
+        log("sceVideoOutRegisterBuffers 0x%08X", rc);
+        return false;
+    }
+    sceVideoOutSetFlipRate(g_video, 0);  // 60 Hz
+    g_soft.assign((size_t)SCREEN_W * SCREEN_H, 0xFF000000u);
+    log("Software-Zeichenweg über VideoOut aktiv");
+    return true;
+}
+
+void present_videoout() {
+    memcpy(g_vo_buf[g_vo_back], g_soft.data(), g_soft.size() * 4);
+    const int64_t id = ++g_flip_id;
+    sceVideoOutSubmitFlip(g_video, g_vo_back, ORBIS_VIDEO_OUT_FLIP_VSYNC, id);
+    // Warten, bis genau dieses Bild auf dem Schirm ist (gibt zugleich den Takt vor)
+    for (int guard = 0; guard < 8; guard++) {
+        OrbisVideoOutFlipStatus st;
+        memset(&st, 0, sizeof st);
+        sceVideoOutGetFlipStatus(g_video, &st);
+        if (st.flipArg >= id) break;
+        OrbisKernelEvent ev;
+        int count = 0;
+        OrbisKernelUseconds timeout = 50000;
+        if (sceKernelWaitEqueue(g_flip_queue, &ev, 1, &count, &timeout) != 0) break;
+    }
+    g_vo_back = (g_vo_back + 1) % VO_BUFFERS;
+}
 
 GLuint load_binary(GLenum type, const char *name) {
     auto it = g_shaders.find(name);
@@ -193,7 +265,12 @@ bool init(const AppInfo &info) {
     log("%s startet", info.name);
     sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
     init_pad();  // Reihenfolge wie im OpenOrbis-Beispiel: erst Eingabe, dann GPU
-    if (!init_gpu()) return false;
+    const bool force_soft = file_exists(g_data + "software-render");
+    if (force_soft) log("Software-Zeichenweg erzwungen (software-render)");
+    if (force_soft || !init_gpu()) {
+        if (!force_soft) log("Piglet nicht verfügbar - Software-Zeichenweg");
+        if (!init_videoout()) return false;
+    }
     g_last = now();
     return true;
 }
@@ -234,6 +311,11 @@ uint32_t poll() {
 bool should_quit() { return false; }
 
 void present() {
+    if (!g_soft.empty()) {  // Software-Weg: VSync über VideoOut-Flip
+        present_videoout();
+        g_last = now();
+        return;
+    }
     eglSwapBuffers(g_display, g_surface);
     double el = now() - g_last;
     if (el < 1.0 / 60) sceKernelUsleep((uint32_t)((1.0 / 60 - el) * 1e6));
@@ -287,6 +369,8 @@ void framebuffer_size(int &w, int &h) {
     w = SCREEN_W;
     h = SCREEN_H;
 }
+
+uint32_t *soft_framebuffer() { return g_soft.empty() ? nullptr : g_soft.data(); }
 
 std::string asset_path(const std::string &rel) { return "/app0/assets/" + rel; }
 std::string data_path(const std::string &rel) { return g_data + rel; }
@@ -373,6 +457,54 @@ int keyboard(const std::string &title, std::string &text, KeyboardKind kind, boo
     if (res.endstatus != ORBIS_DIALOG_OK) return 0;
     text = from_utf16(buf.c_str());
     return 1;
+}
+
+// --- Ton ---------------------------------------------------------------------
+namespace {
+constexpr int GRAIN = 1024;  // Stereo-Frames je sceAudioOutOutput
+int g_audio = -1;
+int16_t g_grain[GRAIN * 2];
+int g_fill = 0;
+}  // namespace
+
+bool audio_open() {
+    if (g_audio >= 0) return true;
+    sceAudioOutInit();  // Fehler = schon initialisiert
+    g_audio = sceAudioOutOpen(ORBIS_USER_SERVICE_USER_ID_SYSTEM, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, GRAIN, AUDIO_RATE,
+                              ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+    if (g_audio < 0) {
+        log("sceAudioOutOpen 0x%08X", g_audio);
+        g_audio = -1;
+        return false;
+    }
+    g_fill = 0;
+    return true;
+}
+
+void audio_write(const int16_t *frames, int count) {
+    if (g_audio < 0) return;
+    while (count > 0) {
+        int take = GRAIN - g_fill;
+        if (take > count) take = count;
+        memcpy(g_grain + g_fill * 2, frames, (size_t)take * 4);
+        g_fill += take;
+        frames += take * 2;
+        count -= take;
+        if (g_fill == GRAIN) {
+            sceAudioOutOutput(g_audio, g_grain);  // blockiert bis zum nächsten Block
+            g_fill = 0;
+        }
+    }
+}
+
+double audio_latency() { return (2.0 * GRAIN + g_fill) / AUDIO_RATE; }
+
+void audio_close() {
+    if (g_audio >= 0) {
+        sceAudioOutOutput(g_audio, nullptr);  // leeren
+        sceAudioOutClose(g_audio);
+    }
+    g_audio = -1;
 }
 
 void notify(const std::string &text) {

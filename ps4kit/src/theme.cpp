@@ -63,10 +63,9 @@ bool load(Fonts &out) {
 Fonts &fonts() { return g_fonts; }
 
 void background(double t) {
-    gfx::rect(0, 0, pk::SCREEN_W, pk::SCREEN_H, BG_BOTTOM);
-    gfx::vfade(0, 0, pk::SCREEN_W, pk::SCREEN_H, BG_TOP, 1.0f, 0.0f);
+    gfx::fullscreen_gradient(BG_TOP, BG_BOTTOM);
     // Wellen: übereinanderliegende, sanft verschobene Bänder
-    const int cols = 48;
+    const int cols = gfx::is_software() ? 24 : 48;  // CPU: gröbere Wellen reichen
     for (int band = 0; band < 3; band++) {
         float base = 640 + band * 70.0f;
         float amp = 46 - band * 10.0f;
@@ -80,7 +79,7 @@ void background(double t) {
             float y1 = base + amp * std::sin(x1 / 330.0f + ph * 2 * PI + band) +
                        amp * 0.4f * std::sin(x1 / 140.0f - ph * 3);
             gfx::Point p[4] = {{x0, y0, 1}, {x1, y1, 1}, {x1, y1 + 140, 1}, {x0, y0 + 140, 1}};
-            gfx::vfade_quad(p, rgb(0x8fc3ff), alpha * 1.6f, 0.0f);
+            if (!gfx::is_software()) gfx::vfade_quad(p, rgb(0x8fc3ff), alpha * 1.6f, 0.0f);  // CPU: nur Linien
             line(x0, y0, x1, y1, 2.0f, rgb(0xcfe6ff, alpha * 3.0f));
         }
     }

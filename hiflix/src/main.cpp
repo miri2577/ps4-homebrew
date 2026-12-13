@@ -1,0 +1,1310 @@
+// HiFlix - Filme und Serien aus HiDrive auf der PS4.
+//
+// Bibliothek wie in PigFlix (/Pigflix/Filme, /Pigflix/Serien), Metadaten von
+// TMDB, Raster- und Coverflow-Ansicht im Stil der PS4-Oberfläche.
+
+#include "images.h"
+#include "library.h"
+#include "player.h"
+#include "titles.h"
+
+#include "font.h"
+#include "gfx.h"
+#include "http.h"
+#include "input.h"
+#include "jobs.h"
+#include "pk.h"
+#include "theme.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <dirent.h>
+#include <functional>
+#include <unistd.h>
+#include <memory>
+#include <string>
+#include <vector>
+
+using gfx::rgb;
+using pk::approach;
+
+namespace {
+
+enum Screen { HOME, DETAIL, SERIES, PLAYER, SETTINGS };
+enum Tab { TAB_MOVIES, TAB_SERIES, TAB_COUNT };
+const char *TAB_NAMES[TAB_COUNT] = {"Filme", "Serien"};
+enum Sort { SORT_NEW, SORT_AZ, SORT_YEAR, SORT_RATING, SORT_COUNT };
+const char *SORT_NAMES[SORT_COUNT] = {"Neu hinzugefügt", "A-Z", "Jahr", "Bewertung"};
+
+// Raster
+constexpr int COLS = 7;
+constexpr float TILE_W = 212, TILE_H = 318, GAP_X = 34, GAP_Y = 92;
+constexpr float GRID_X = (pk::SCREEN_W - (COLS * TILE_W + (COLS - 1) * GAP_X)) / 2;
+constexpr float GRID_Y = 250;
+
+struct Dialog {
+    bool open = false;
+    std::string title, text;
+    std::vector<std::string> buttons;
+    int focus = 0;
+    std::function<void(int)> done;
+};
+
+struct Menu {  // Auswahlliste (Tonspur, Untertitel, Sortierung)
+    bool open = false;
+    std::string title;
+    std::vector<std::string> items;
+    int focus = 0, checked = -1;
+    std::function<void(int)> done;
+};
+
+struct App {
+    Library lib;
+    pk::Input input;
+    double t = 0, dt = 0;
+    Screen screen = HOME;
+    Tab tab = TAB_MOVIES;
+    Sort sort = SORT_NEW;
+    std::string filter;  // Suche
+    bool coverflow = false;
+
+    // Startseite
+    int focus[TAB_COUNT] = {0, 0};
+    float scroll[TAB_COUNT] = {0, 0};  // Raster: Zeile (gleitend)
+    float flow[TAB_COUNT] = {0, 0};    // Coverflow: Position (gleitend)
+    float tab_x = 0;                   // Unterstreichung
+    std::vector<int> visible;          // Indizes in movies/series nach Filter+Sortierung
+    std::string visible_key;
+    double backdrop_since = 0;
+    std::string backdrop_url, backdrop_prev;
+
+    // Details
+    Item current;
+    int detail_focus = 0;
+    std::vector<Season> seasons;
+    bool seasons_loading = false;
+    std::string seasons_error;
+    int season_focus = 0, episode_focus = 0;
+    float episode_scroll = 0;
+    bool in_episodes = false;
+
+    // Player
+    Player player;
+    std::string play_path, play_title, play_subtitle;
+    Screen play_return = HOME;
+    double osd_until = 0;
+    double seek_target = -1, seek_last_input = 0;
+    int seek_dir = 0;
+    double last_progress_save = 0;
+    bool stats = false;
+    int next_episode = -1;  // automatisch weiter
+
+    // Einstellungen
+    int setting_focus = 0;
+    bool checking = false;
+
+    Dialog dialog;
+    Menu menu;
+    std::string toast;
+    double toast_until = 0;
+};
+
+App *g_app = nullptr;
+
+// Tastenhinweise der Seite - nicht, solange ein Menü oder Dialog darüber liegt
+void hints(const std::vector<std::pair<std::string, std::string>> &items);
+
+void hints(const std::vector<std::pair<std::string, std::string>> &items) {
+    if (g_app && (g_app->menu.open || g_app->dialog.open)) return;
+    theme::hints(items);
+}
+
+// --- Hilfen ---------------------------------------------------------------------------
+
+std::vector<Item> &list(App &a) { return a.tab == TAB_MOVIES ? a.lib.movies : a.lib.series; }
+
+void show_toast(App &a, const std::string &text, double secs = 3.5) {
+    a.toast = text;
+    a.toast_until = a.t + secs;
+}
+
+void show_dialog(App &a, const std::string &title, const std::string &text, std::vector<std::string> buttons,
+                 std::function<void(int)> done = nullptr) {
+    a.dialog = Dialog{true, title, text, std::move(buttons), 0, std::move(done)};
+}
+
+void show_menu(App &a, const std::string &title, std::vector<std::string> items, int checked,
+               std::function<void(int)> done) {
+    a.menu = Menu{true, title, std::move(items), std::max(0, checked), checked, std::move(done)};
+}
+
+std::string lower(std::string s) {
+    for (auto &c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+void rebuild_visible(App &a) {
+    auto &items = list(a);
+    std::string key = std::to_string(a.tab) + "|" + std::to_string(a.sort) + "|" + a.filter + "|" +
+                      std::to_string(items.size()) + "|" + std::to_string((uintptr_t)items.data());
+    // Metadaten ändern sich laufend (Jahr/Bewertung): bei diesen Sortierungen
+    // jede Sekunde neu sortieren, sonst nur bei Änderung.
+    if (key == a.visible_key && !((a.sort == SORT_YEAR || a.sort == SORT_RATING) && fmod(a.t, 1.0) < a.dt)) return;
+    std::string sel = a.visible.empty() || a.focus[a.tab] >= (int)a.visible.size()
+                          ? ""
+                          : (a.visible_key.empty() ? "" : items[std::min((size_t)a.visible[a.focus[a.tab]], items.size() - 1)].path);
+    a.visible_key = key;
+    a.visible.clear();
+    std::string f = lower(a.filter);
+    for (size_t i = 0; i < items.size(); i++)
+        if (f.empty() || lower(items[i].title()).find(f) != std::string::npos) a.visible.push_back((int)i);
+    std::stable_sort(a.visible.begin(), a.visible.end(), [&](int x, int y) {
+        const Item &p = items[x], &q = items[y];
+        switch (a.sort) {
+        case SORT_NEW: return p.modified > q.modified;
+        case SORT_AZ: return strcasecmp(p.title().c_str(), q.title().c_str()) < 0;
+        case SORT_YEAR: return p.year > q.year;
+        case SORT_RATING: return p.rating > q.rating;
+        default: return false;
+        }
+    });
+    int nf = 0;
+    for (size_t i = 0; i < a.visible.size(); i++)
+        if (items[a.visible[i]].path == sel) nf = (int)i;
+    a.focus[a.tab] = std::min(nf, std::max(0, (int)a.visible.size() - 1));
+}
+
+const Item *focused_item(App &a) {
+    if (a.visible.empty()) return nullptr;
+    return &list(a)[a.visible[std::min(a.focus[a.tab], (int)a.visible.size() - 1)]];
+}
+
+std::string meta_line(const Item &it) {
+    std::string s;
+    auto add = [&](const std::string &x) {
+        if (x.empty()) return;
+        if (!s.empty()) s += "   ·   ";
+        s += x;
+    };
+    add(it.year);
+    if (it.rating > 0) {
+        char b[16];
+        snprintf(b, sizeof b, "★ %.1f", it.rating);
+        add(b);
+    }
+    add(it.genres);
+    if (!it.series && it.video_size > 0) add(titles::size_text(it.video_size));
+    return s;
+}
+
+// Poster mit Platzhalter (Titel auf Farbfläche), wenn kein Bild da ist.
+void draw_poster(const Item &it, float x, float y, float w, float h, float alpha, bool urgent) {
+    const images::Image *img = images::get(images::tmdb(it.poster, "w342"), 342, urgent);
+    float a = img ? img->alpha(g_app->t) : 0;
+    if (a < 1) {
+        gfx::rounded_rect(x, y, w, h, 6, rgb(0x16336a, 0.95f * alpha));
+        gfx::vfade(x, y + h * 0.4f, w, h * 0.6f, rgb(0x061430), 0, 0.6f * alpha);
+        auto &f = theme::fonts();
+        float px = std::max(18.0f, w * 0.1f);
+        auto lines = font::wrap(f.bold, px, it.title(), w - 24, 4);
+        float ly = y + h * 0.5f - lines.size() * font::line_height(f.bold, px) / 2;
+        for (auto &l : lines) {
+            font::draw(f.bold, px, l, x + w / 2, ly, theme::TEXT.with_alpha(alpha * (1 - a)), font::CENTER);
+            ly += font::line_height(f.bold, px);
+        }
+    }
+    if (img) gfx::image_cover(img->tex, x, y, w, h, a * alpha);
+}
+
+void progress_bar(float x, float y, float w, float frac, float alpha) {
+    gfx::rect(x, y, w, 6, rgb(0x000000, 0.55f * alpha));
+    gfx::rect(x, y, w * std::max(0.0f, std::min(1.0f, frac)), 6, theme::ACCENT.with_alpha(alpha));
+}
+
+// Fortschritt eines Eintrags (Film: Datei; Serie: zuletzt gesehene Folge)
+const Progress *item_progress(App &a, const Item &it) {
+    if (!it.series) return a.lib.progress_for(it.video);
+    const Progress *best = nullptr;
+    for (auto &kv : a.lib.progress)
+        if (kv.first.rfind(it.path + "/", 0) == 0 && (!best || kv.second.at > best->at)) best = &kv.second;
+    return best;
+}
+
+// --- Hintergrund ---------------------------------------------------------------------
+
+void draw_backdrop(App &a, const std::string &url, float strength) {
+    if (url != a.backdrop_url) {
+        a.backdrop_prev = a.backdrop_url;
+        a.backdrop_url = url;
+        a.backdrop_since = a.t;
+    }
+    auto draw_one = [&](const std::string &u, float alpha) {
+        if (u.empty() || alpha <= 0.01f) return false;
+        const images::Image *img = images::get(u, 1280, true);
+        if (!img) return false;
+        gfx::image_cover(img->tex, 0, 0, pk::SCREEN_W, pk::SCREEN_H, alpha * img->alpha(a.t) * strength);
+        return true;
+    };
+    float k = (float)std::min(1.0, (a.t - a.backdrop_since) / 0.6);
+    // altes Bild nur ausblenden, wenn das neue schon geladen ist
+    const images::Image *cur = a.backdrop_url.empty() ? nullptr : images::get(a.backdrop_url, 1280, true);
+    if (!cur) {
+        draw_one(a.backdrop_prev, 1);
+        a.backdrop_since = a.t;
+    } else {
+        draw_one(a.backdrop_prev, 1 - k);
+        draw_one(a.backdrop_url, k);
+    }
+    // Lesbarkeit: abdunkeln wie in der PS4-Spieleansicht
+    gfx::hfade(0, 0, pk::SCREEN_W * 0.75f, pk::SCREEN_H, rgb(0x041838), 0.92f * strength, 0.25f * strength);
+    gfx::rect(pk::SCREEN_W * 0.75f, 0, pk::SCREEN_W * 0.25f, pk::SCREEN_H, rgb(0x041838, 0.25f * strength));
+    gfx::vfade(0, pk::SCREEN_H * 0.45f, pk::SCREEN_W, pk::SCREEN_H * 0.55f, rgb(0x041838), 0, 0.95f * strength);
+    gfx::vfade(0, 0, pk::SCREEN_W, 220, rgb(0x041838), 0.7f * strength, 0);
+}
+
+// --- Startseite: Kopf ------------------------------------------------------------------
+
+void draw_tabs(App &a) {
+    auto &f = theme::fonts();
+    float x = 96;
+    float target_x = 0, target_w = 0;
+    for (int i = 0; i < TAB_COUNT; i++) {
+        float w = font::width(f.bold, 40, TAB_NAMES[i]);
+        bool on = i == a.tab;
+        font::draw(on ? f.bold : f.regular, 40, TAB_NAMES[i], x, 56, on ? theme::TEXT : theme::TEXT_FAINT);
+        if (on) {
+            target_x = x;
+            target_w = w;
+        }
+        x += w + 56;
+    }
+    if (a.tab_x == 0) a.tab_x = target_x;
+    a.tab_x = approach(a.tab_x, target_x, a.dt, 16);
+    gfx::rounded_rect(a.tab_x, 114, target_w, 4, 2, theme::TEXT);
+    // Kontext rechts: Anzahl, Sortierung, Suche, Uhr
+    std::string ctx = std::to_string(a.visible.size()) + (a.tab == TAB_MOVIES ? " Filme" : " Serien");
+    if (!a.filter.empty()) ctx = "Suche \"" + a.filter + "\":  " + ctx;
+    ctx += "   ·   " + std::string(SORT_NAMES[a.sort]);
+    if (a.lib.scanning) ctx = "Aktualisiere …   ·   " + ctx;
+    time_t now = (time_t)pk::unix_time();
+    struct tm lt;
+    localtime_r(&now, &lt);
+    char clock[16];
+    strftime(clock, sizeof clock, "%H:%M", &lt);
+    float cw = font::width(f.regular, 34, clock);
+    font::draw(f.regular, 34, clock, pk::SCREEN_W - 96, 58, theme::TEXT, font::RIGHT);
+    font::draw(f.regular, 28, ctx, pk::SCREEN_W - 96 - cw - 48, 64, theme::TEXT_DIM, font::RIGHT);
+    if (a.lib.scanning) theme::spinner(pk::SCREEN_W - 96 - cw - 48 - font::width(f.regular, 28, ctx) - 30, 82, 13, a.t, theme::TEXT_DIM);
+}
+
+// --- Rasteransicht ----------------------------------------------------------------------
+
+void draw_grid(App &a) {
+    auto &items = list(a);
+    auto &f = theme::fonts();
+    const Item *fi = focused_item(a);
+    draw_backdrop(a, fi ? images::tmdb(fi->backdrop, "w1280") : "", 0.55f);
+    const int n = (int)a.visible.size();
+    const int row = a.focus[a.tab] / COLS;
+    // Fokuszeile bleibt in der oberen Hälfte
+    float target = std::max(0, row - 1);
+    a.scroll[a.tab] = approach(a.scroll[a.tab], target, a.dt, 12);
+    const float row_h = TILE_H + GAP_Y;
+    const float base_y = GRID_Y - a.scroll[a.tab] * row_h;
+    gfx::clip_push(0, 150, pk::SCREEN_W, pk::SCREEN_H - 150);
+    int first_row = std::max(0, (int)a.scroll[a.tab] - 1), last_row = (int)a.scroll[a.tab] + 4;
+    // Vorladen: nächste zwei Zeilen mit geringer Priorität
+    for (int i = first_row * COLS; i < std::min(n, (last_row + 2) * COLS); i++) {
+        int r = i / COLS, c = i % COLS;
+        const Item &it = items[a.visible[i]];
+        if (r > last_row) {
+            images::get(images::tmdb(it.poster, "w342"), 342, false);
+            continue;
+        }
+        float x = GRID_X + c * (TILE_W + GAP_X), y = base_y + r * row_h;
+        if (y > pk::SCREEN_H || y + TILE_H < 150) continue;
+        bool focus = i == a.focus[a.tab];
+        float s = focus ? 1.08f : 1.0f;
+        float w = TILE_W * s, h = TILE_H * s;
+        float px = x - (w - TILE_W) / 2, py = y - (h - TILE_H) / 2;
+        if (focus) gfx::rounded_rect(px + 6, py + 14, w, h, 8, rgb(0, 0.45f));  // Schatten
+        draw_poster(it, px, py, w, h, focus ? 1.0f : 0.86f, true);
+        const Progress *p = item_progress(a, it);
+        if (p && p->watched() && !it.series) {
+            gfx::rounded_rect(px + w - 48, py + 10, 38, 38, 19, rgb(0x0c2a5c, 0.9f));
+            font::draw(f.bold, 24, "✓", px + w - 29, py + 14, theme::TEXT, font::CENTER);
+        } else if (p && p->pos > 60) {
+            progress_bar(px + 10, py + h - 16, w - 20, p->fraction(), 1);
+        }
+        if (focus) {
+            theme::focus_frame(px, py, w, h, 6, a.t);
+            std::string t = font::ellipsize(f.bold, 28, it.title(), TILE_W + GAP_X * 2 - 10);
+            font::draw(f.bold, 28, t, x + TILE_W / 2, py + h + 16, theme::TEXT, font::CENTER);
+            if (!it.year.empty())
+                font::draw(f.regular, 24, it.year, x + TILE_W / 2, py + h + 52, theme::TEXT_DIM, font::CENTER);
+        }
+    }
+    gfx::clip_pop();
+    // Bildlaufleiste
+    int rows = (n + COLS - 1) / COLS;
+    if (rows > 3) {
+        float track = pk::SCREEN_H - 250 - 140;
+        float hh = std::max(40.0f, track * 3 / rows);
+        float yy = 250 + (track - hh) * (a.scroll[a.tab] / std::max(1, rows - 2));
+        gfx::rounded_rect(pk::SCREEN_W - 44, 250, 6, track, 3, rgb(0xffffff, 0.12f));
+        gfx::rounded_rect(pk::SCREEN_W - 44, yy, 6, hh, 3, rgb(0xffffff, 0.6f));
+    }
+}
+
+// --- Coverflow ---------------------------------------------------------------------------
+
+// Eine Karte im Raum: Mitte cx, Winkel ang (Bogenmaß, um die senkrechte Achse),
+// Tiefe z (> 0 = hinten). Projiziert auf den Bildschirm.
+void flow_card(const Item &it, float cx, float cy, float w, float h, float ang, float z, float alpha, bool urgent) {
+    const float focal = 1400;
+    const float hw = w / 2, hh = h / 2;
+    float ca = std::cos(ang), sa = std::sin(ang);
+    // Ecken im Raum (x links/rechts, z Tiefe)
+    float xl = -hw * ca, zl = z - hw * sa;
+    float xr = hw * ca, zr = z + hw * sa;
+    auto proj = [&](float x, float y, float zz) {
+        float s = focal / (focal + zz);
+        return gfx::Point{cx + x * s, cy + y * s, 1.0f / s};
+    };
+    gfx::Point q[4] = {proj(xl, -hh, zl), proj(xr, -hh, zr), proj(xr, hh, zr), proj(xl, hh, zl)};
+    const images::Image *img = images::get(images::tmdb(it.poster, "w342"), 342, urgent);
+    float ia = img ? img->alpha(g_app->t) : 0;
+    if (ia < 1) {
+        gfx::solid_quad(q, rgb(0x16336a, alpha));
+        if (std::fabs(ang) < 0.05f) {  // Titel nur auf der flachen Mittelkarte
+            auto &f = theme::fonts();
+            auto lines = font::wrap(f.bold, 34, it.title(), w - 40, 4);
+            float ly = cy - lines.size() * font::line_height(f.bold, 34) / 2;
+            for (auto &l : lines) {
+                font::draw(f.bold, 34, l, cx, ly, theme::TEXT.with_alpha(alpha * (1 - ia)), font::CENTER);
+                ly += font::line_height(f.bold, 34);
+            }
+        }
+    }
+    if (img) gfx::image_quad(img->tex, q, alpha * ia);
+    // Spiegelung: unten angesetzt, gespiegelt, ausgeblendet
+    const float refl = 0.32f;
+    gfx::Point r[4] = {q[3], q[2], proj(xr, hh + h * refl, zr), proj(xl, hh + h * refl, zl)};
+    if (img) gfx::image_quad(img->tex, r, alpha * ia * 0.22f, 1.0f, 1.0f - refl);
+    else gfx::solid_quad(r, rgb(0x16336a, alpha * 0.15f));
+    gfx::vfade_quad(r, rgb(0x041838), 0.35f, 1.0f);
+}
+
+void draw_coverflow(App &a) {
+    auto &items = list(a);
+    auto &f = theme::fonts();
+    const Item *fi = focused_item(a);
+    draw_backdrop(a, fi ? images::tmdb(fi->backdrop, "w1280") : "", 0.9f);
+    const int n = (int)a.visible.size();
+    a.flow[a.tab] = approach(a.flow[a.tab], (float)a.focus[a.tab], a.dt, 11);
+    const float pos = a.flow[a.tab];
+    const float cx = pk::SCREEN_W / 2, cy = 470;
+    const float W = 330, H = 495;
+    // Reihenfolge: von außen nach innen zeichnen (Mitte zuletzt)
+    std::vector<std::pair<float, int>> order;
+    for (int i = std::max(0, (int)pos - 8); i <= std::min(n - 1, (int)pos + 9); i++) order.push_back({std::fabs(i - pos), i});
+    std::sort(order.begin(), order.end(), [](auto &x, auto &y) { return x.first > y.first; });
+    for (auto &o : order) {
+        int i = o.second;
+        float d = i - pos;  // Abstand zur Mitte (gleitend)
+        float ad = std::fabs(d);
+        float side = d < 0 ? -1.0f : 1.0f;
+        float k = std::min(1.0f, ad);  // 0 = Mitte, 1 = Seite
+        float ang = side * 1.05f * k;  // ~60°
+        float x = side * (k * 300 + std::max(0.0f, ad - 1) * 150);
+        float z = k * 380;
+        float alpha = ad > 6 ? std::max(0.0f, 7 - ad) : 1.0f;
+        flow_card(items[a.visible[i]], cx + x, cy, W, H, ang, z, alpha, ad < 4);
+    }
+    if (fi) {
+        // Fokusrahmen um die Mittelkarte, sobald sie steht
+        if (std::fabs(pos - a.focus[a.tab]) < 0.05f) theme::focus_frame(cx - W / 2, cy - H / 2, W, H, 4, a.t);
+        float y = cy + H / 2 + 52;
+        font::draw(f.bold, 46, font::ellipsize(f.bold, 46, fi->title(), 1400), cx, y, theme::TEXT, font::CENTER);
+        y += 66;
+        std::string m = meta_line(*fi);
+        if (!m.empty()) font::draw(f.regular, 28, m, cx, y, theme::TEXT_DIM, font::CENTER);
+        y += 48;
+        if (!fi->overview.empty()) {
+            auto lines = font::wrap(f.regular, 26, fi->overview, 1240, 2);
+            for (auto &l : lines) {
+                font::draw(f.regular, 26, l, cx, y, theme::TEXT_FAINT, font::CENTER);
+                y += 36;
+            }
+        }
+        const Progress *p = item_progress(a, *fi);
+        if (p && p->pos > 60 && !p->watched()) progress_bar(cx - W / 2 + 12, cy + H / 2 - 18, W - 24, p->fraction(), 1);
+    }
+    // Position
+    if (n > 1) {
+        std::string c = std::to_string(a.focus[a.tab] + 1) + " / " + std::to_string(n);
+        font::draw(f.regular, 24, c, cx, 168, theme::TEXT_FAINT, font::CENTER);
+    }
+}
+
+// --- Detailseite (Film) ---------------------------------------------------------------
+
+struct Button {
+    std::string label;
+    std::function<void()> action;
+};
+
+void start_playback(App &a, const std::string &path, const std::string &title, const std::string &subtitle,
+                    double from, Screen back);
+
+std::vector<Button> movie_buttons(App &a) {
+    std::vector<Button> b;
+    const Item &it = a.current;
+    const Progress *p = a.lib.progress_for(it.video);
+    if (p && p->pos > 60 && !p->watched()) {
+        double pos = p->pos;
+        b.push_back({"Fortsetzen (" + titles::clock_text(pos) + ")",
+                     [&a, pos]() { start_playback(a, a.current.video, a.current.title(), a.current.year, pos, DETAIL); }});
+        b.push_back({"Von vorn", [&a]() { start_playback(a, a.current.video, a.current.title(), a.current.year, 0, DETAIL); }});
+    } else {
+        b.push_back({"Abspielen", [&a]() { start_playback(a, a.current.video, a.current.title(), a.current.year, 0, DETAIL); }});
+    }
+    if (p && p->watched())
+        b.push_back({"Als ungesehen markieren", [&a]() {
+                         a.lib.progress.erase(a.current.video);
+                         a.lib.save_progress();
+                     }});
+    else
+        b.push_back({"Als gesehen markieren", [&a]() {
+                         a.lib.set_progress(a.current.video, 1, 1);
+                     }});
+    return b;
+}
+
+void draw_detail(App &a) {
+    auto &f = theme::fonts();
+    const Item &it = a.current;
+    draw_backdrop(a, images::tmdb(it.backdrop, "w1280"), 1.0f);
+    const float px = 120, py = 210, pw = 380, ph = 570;
+    gfx::rounded_rect(px + 8, py + 16, pw, ph, 8, rgb(0, 0.5f));
+    draw_poster(it, px, py, pw, ph, 1, true);
+    float x = px + pw + 80, w = pk::SCREEN_W - x - 140, y = py - 6;
+    auto tl = font::wrap(f.bold, 62, it.title(), w, 2);
+    for (auto &l : tl) {
+        font::draw(f.bold, 62, l, x, y, theme::TEXT);
+        y += 76;
+    }
+    y += 6;
+    std::string m = meta_line(it);
+    if (!m.empty()) {
+        font::draw(f.regular, 30, m, x, y, theme::TEXT_DIM);
+        y += 52;
+    }
+    std::string tags = titles::tags(it.video.substr(it.video.rfind('/') + 1));
+    if (!tags.empty()) {
+        float tx = x;
+        size_t s = 0;
+        while (s < tags.size()) {  // "1080p · x265" -> einzelne Plaketten
+            size_t e = tags.find(" · ", s);
+            std::string tg = tags.substr(s, e == std::string::npos ? std::string::npos : e - s);
+            float tw = font::width(f.bold, 22, tg) + 24;
+            gfx::outline(tx, y, tw, 36, 6, 2, rgb(0xffffff, 0.55f));
+            font::draw(f.bold, 22, tg, tx + tw / 2, y + 5, theme::TEXT_DIM, font::CENTER);
+            tx += tw + 12;
+            if (e == std::string::npos) break;
+            s = e + 3;
+        }
+        y += 60;
+    }
+    if (!it.overview.empty()) y = font::draw_wrapped(f.regular, 30, it.overview, x, y + 8, w, theme::TEXT, 6) + 24;
+    else if (!it.meta) y += 20;
+    // Schaltflächen
+    auto buttons = movie_buttons(a);
+    a.detail_focus = std::min(a.detail_focus, (int)buttons.size() - 1);
+    float by = std::max(y + 20, py + ph - 76.0f), bx = x;
+    for (int i = 0; i < (int)buttons.size(); i++) {
+        float bw = font::width(f.bold, 30, buttons[i].label) + 80;
+        bool on = i == a.detail_focus;
+        gfx::rounded_rect(bx, by, bw, 76, 8, on ? rgb(0xffffff, 0.95f) : rgb(0xffffff, 0.14f));
+        font::draw(f.bold, 30, buttons[i].label, bx + bw / 2, by + 20, on ? rgb(0x0a2a60) : theme::TEXT, font::CENTER);
+        if (on) theme::focus_frame(bx, by, bw, 76, 8, a.t);
+        bx += bw + 24;
+    }
+    const Progress *p = a.lib.progress_for(it.video);
+    if (p && p->pos > 60 && !p->watched()) {
+        progress_bar(px + 14, py + ph - 20, pw - 28, p->fraction(), 1);
+    }
+    hints({{"x", "Auswählen"}, {"o", "Zurück"}});
+}
+
+// --- Serie: Staffeln und Folgen -------------------------------------------------------
+
+void load_seasons(App &a) {
+    a.seasons.clear();
+    a.seasons_loading = true;
+    a.seasons_error.clear();
+    a.season_focus = a.episode_focus = 0;
+    a.episode_scroll = 0;
+    a.in_episodes = false;
+    std::string path = a.current.path;
+    a.lib.seasons(a.current, [&a, path](std::vector<Season> s, std::string err) {
+        if (a.current.path != path) return;
+        a.seasons_loading = false;
+        a.seasons = std::move(s);
+        a.seasons_error = err;
+        // Weiter bei der zuletzt gesehenen Folge
+        const Progress *best = nullptr;
+        std::string best_path;
+        for (auto &kv : a.lib.progress)
+            if (kv.first.rfind(path + "/", 0) == 0 && (!best || kv.second.at > best->at)) {
+                best = &kv.second;
+                best_path = kv.first;
+            }
+        for (int si = 0; si < (int)a.seasons.size(); si++)
+            for (int ei = 0; ei < (int)a.seasons[si].episodes.size(); ei++)
+                if (a.seasons[si].episodes[ei].path == best_path) {
+                    a.season_focus = si;
+                    a.episode_focus = best->watched() && ei + 1 < (int)a.seasons[si].episodes.size() ? ei + 1 : ei;
+                    a.in_episodes = true;
+                }
+    });
+}
+
+std::string episode_label(const Episode &e) {
+    std::string n = e.number >= 0 ? "Folge " + std::to_string(e.number) : "";
+    if (!e.title.empty()) return n.empty() ? e.title : n + "  ·  " + e.title;
+    if (!n.empty()) return n;
+    std::string s = e.name;
+    size_t dot = s.rfind('.');
+    return dot == std::string::npos ? s : s.substr(0, dot);
+}
+
+void play_episode(App &a, int si, int ei, bool resume) {
+    const Season &s = a.seasons[si];
+    const Episode &e = s.episodes[ei];
+    const Progress *p = a.lib.progress_for(e.path);
+    double from = resume && p && p->pos > 60 && !p->watched() ? p->pos : 0;
+    std::string sub = s.name + "  ·  " + episode_label(e);
+    start_playback(a, e.path, a.current.title(), sub, from, SERIES);
+    a.next_episode = ei + 1 < (int)s.episodes.size() ? ei + 1 : -1;
+}
+
+void draw_series(App &a) {
+    auto &f = theme::fonts();
+    const Item &it = a.current;
+    draw_backdrop(a, images::tmdb(it.backdrop, "w1280"), 1.0f);
+    // Kopf: Poster klein + Titel + Infos
+    const float px = 120, py = 180, pw = 230, ph = 345;
+    gfx::rounded_rect(px + 6, py + 12, pw, ph, 8, rgb(0, 0.5f));
+    draw_poster(it, px, py, pw, ph, 1, true);
+    float x = px + pw + 60, w = pk::SCREEN_W - x - 140;
+    font::draw(f.bold, 56, font::ellipsize(f.bold, 56, it.title(), w), x, py - 4, theme::TEXT);
+    std::string m = meta_line(it);
+    if (!m.empty()) font::draw(f.regular, 28, m, x, py + 74, theme::TEXT_DIM);
+    if (!it.overview.empty()) font::draw_wrapped(f.regular, 27, it.overview, x, py + 124, w, theme::TEXT, 5);
+    if (a.seasons_loading) {
+        theme::spinner(pk::SCREEN_W / 2, 760, 24, a.t, theme::TEXT);
+        font::draw(f.regular, 28, "Staffeln werden geladen …", pk::SCREEN_W / 2, 800, theme::TEXT_DIM, font::CENTER);
+        hints({{"o", "Zurück"}});
+        return;
+    }
+    if (a.seasons.empty()) {
+        std::string msg = a.seasons_error.empty() ? "Keine Folgen in diesem Ordner gefunden." : a.seasons_error;
+        font::draw(f.regular, 30, msg, pk::SCREEN_W / 2, 760, theme::TEXT_DIM, font::CENTER);
+        hints({{"o", "Zurück"}});
+        return;
+    }
+    // Staffel-Reiter
+    float sy = 580, sx = px;
+    for (int i = 0; i < (int)a.seasons.size(); i++) {
+        std::string label = a.seasons[i].number > 0 ? "Staffel " + std::to_string(a.seasons[i].number) : a.seasons[i].name;
+        float tw = font::width(f.bold, 30, label) + 56;
+        bool on = i == a.season_focus;
+        if (sx + tw > pk::SCREEN_W - 120) break;
+        gfx::rounded_rect(sx, sy, tw, 62, 31,
+                          on ? (a.in_episodes ? rgb(0xffffff, 0.3f) : rgb(0xffffff, 0.95f)) : rgb(0xffffff, 0.1f));
+        font::draw(f.bold, 30, label, sx + tw / 2, sy + 13, on && !a.in_episodes ? rgb(0x0a2a60) : theme::TEXT,
+                   font::CENTER);
+        if (on && !a.in_episodes) theme::focus_frame(sx, sy, tw, 62, 31, a.t);
+        sx += tw + 16;
+    }
+    // Folgenliste
+    const Season &s = a.seasons[a.season_focus];
+    const float ly = 676, row_h = 92, lw = pk::SCREEN_W - 2 * px;
+    const int rows_vis = 3;
+    float target = std::max(0, std::min(a.episode_focus - 1, (int)s.episodes.size() - rows_vis));
+    a.episode_scroll = approach(a.episode_scroll, target, a.dt, 14);
+    gfx::clip_push(0, ly - 8, pk::SCREEN_W, rows_vis * row_h + 8);
+    for (int i = 0; i < (int)s.episodes.size(); i++) {
+        float y = ly + (i - a.episode_scroll) * row_h;
+        if (y < ly - row_h || y > ly + rows_vis * row_h) continue;
+        const Episode &e = s.episodes[i];
+        bool on = a.in_episodes && i == a.episode_focus;
+        gfx::rounded_rect(px, y, lw, row_h - 12, 8, on ? rgb(0xffffff, 0.2f) : rgb(0x000000, 0.25f));
+        font::draw(f.bold, 30, font::ellipsize(f.bold, 30, episode_label(e), lw - 420), px + 32, y + 12, theme::TEXT);
+        std::string sub = titles::size_text(e.size);
+        std::string tg = titles::tags(e.name);
+        if (!tg.empty()) sub += "   ·   " + tg;
+        font::draw(f.regular, 22, sub, px + 32, y + 50, theme::TEXT_FAINT);
+        const Progress *p = a.lib.progress_for(e.path);
+        if (p && p->watched()) {
+            font::draw(f.regular, 26, "✓ Gesehen", px + lw - 32, y + 24, theme::TEXT_DIM, font::RIGHT);
+        } else if (p && p->pos > 60) {
+            font::draw(f.regular, 24, titles::clock_text(p->pos) + " / " + titles::clock_text(p->dur), px + lw - 32,
+                       y + 16, theme::TEXT_DIM, font::RIGHT);
+            progress_bar(px + lw - 232, y + 54, 200, p->fraction(), 1);
+        }
+        if (on) theme::focus_frame(px, y, lw, row_h - 12, 8, a.t);
+    }
+    gfx::clip_pop();
+    if (a.in_episodes)
+        hints({{"x", "Abspielen"}, {"s", "Von vorn"}, {"t", "Gesehen"}, {"o", "Zurück"}});
+    else hints({{"x", "Folgen"}, {"o", "Zurück"}});
+}
+
+// --- Player --------------------------------------------------------------------------
+
+void save_position(App &a, bool force = false) {
+    if (a.play_path.empty()) return;
+    if (!force && a.t - a.last_progress_save < 10) return;
+    double pos = a.player.position(), dur = a.player.duration();
+    if (dur <= 0 || pos < 5) return;
+    a.last_progress_save = a.t;
+    a.lib.set_progress(a.play_path, pos, dur);
+}
+
+void start_playback(App &a, const std::string &path, const std::string &title, const std::string &subtitle,
+                    double from, Screen back) {
+    a.play_path = path;
+    a.play_title = title;
+    a.play_subtitle = subtitle;
+    a.play_return = back;
+    a.osd_until = a.t + 4;
+    a.seek_target = -1;
+    a.next_episode = -1;
+    a.last_progress_save = a.t;
+    std::string url = path.rfind("/", 0) == 0 && a.lib.cfg.configured() ? a.lib.url(path) : path;
+#ifndef PK_PS4
+    if (const char *local = getenv("HIFLIX_LOCAL")) url = std::string(local) + path;  // Test ohne Server
+#endif
+    a.player.open(url, a.lib.auth_headers(), from);
+    a.screen = PLAYER;
+    pk::log("Wiedergabe: %s ab %.0f s", http::redact(url).c_str(), from);
+}
+
+void stop_playback(App &a) {
+    save_position(a, true);
+    a.player.close();
+    a.screen = a.play_return;
+    a.play_path.clear();
+}
+
+void draw_player(App &a) {
+    auto &f = theme::fonts();
+    a.player.update();
+    const gfx::Texture &tex = a.player.texture();
+    if (tex.valid()) {
+        float asp = a.player.aspect();
+        float w = pk::SCREEN_W, h = w / asp;
+        if (h > pk::SCREEN_H) {
+            h = pk::SCREEN_H;
+            w = h * asp;
+        }
+        gfx::image(tex, (pk::SCREEN_W - w) / 2, (pk::SCREEN_H - h) / 2, w, h);
+    }
+    // Untertitel
+    std::string sub = a.player.subtitle_text();
+    if (!sub.empty()) {
+        auto lines = font::wrap(f.bold, 44, sub, 1500, 4);
+        float y = pk::SCREEN_H - 90 - lines.size() * 56 - (a.t < a.osd_until ? 150 : 0);
+        for (auto &l : lines) {
+            float w = font::width(f.bold, 44, l);
+            gfx::rounded_rect(pk::SCREEN_W / 2 - w / 2 - 16, y - 4, w + 32, 58, 6, rgb(0, 0.55f));
+            font::draw(f.bold, 44, l, pk::SCREEN_W / 2, y, theme::TEXT, font::CENTER);
+            y += 56;
+        }
+    }
+    Player::State st = a.player.state();
+    if (st == Player::FAILED) {
+        theme::center_message("Wiedergabe nicht möglich", a.player.error());
+        hints({{"o", "Zurück"}});
+        return;
+    }
+    if (a.player.buffering() || (st == Player::OPENING)) {
+        theme::spinner(pk::SCREEN_W / 2, pk::SCREEN_H / 2, 34, a.t, theme::TEXT);
+        if (!tex.valid()) font::draw(f.regular, 30, a.play_title, pk::SCREEN_W / 2, pk::SCREEN_H / 2 + 60, theme::TEXT_DIM, font::CENTER);
+    }
+    bool osd = a.t < a.osd_until || a.player.paused() || a.seek_target >= 0;
+    if (osd) {
+        gfx::vfade(0, 0, pk::SCREEN_W, 220, rgb(0), 0.8f, 0);
+        gfx::vfade(0, pk::SCREEN_H - 300, pk::SCREEN_W, 300, rgb(0), 0, 0.85f);
+        font::draw(f.bold, 44, a.play_title, 96, 56, theme::TEXT);
+        if (!a.play_subtitle.empty()) font::draw(f.regular, 30, a.play_subtitle, 96, 116, theme::TEXT_DIM);
+        double dur = a.player.duration();
+        double pos = a.seek_target >= 0 ? a.seek_target : a.player.position();
+        const float bx = 96, bw = pk::SCREEN_W - 192, by = pk::SCREEN_H - 170;
+        gfx::rounded_rect(bx, by, bw, 8, 4, rgb(0xffffff, 0.25f));
+        float frac = dur > 0 ? (float)(pos / dur) : 0;
+        gfx::rounded_rect(bx, by, bw * frac, 8, 4, theme::ACCENT);
+        gfx::rounded_rect(bx + bw * frac - 12, by - 8, 24, 24, 12, theme::TEXT);
+        font::draw(f.regular, 30, titles::clock_text(pos), bx, by + 26, theme::TEXT);
+        if (dur > 0) {
+            font::draw(f.regular, 30, "-" + titles::clock_text(std::max(0.0, dur - pos)), bx + bw, by + 26, theme::TEXT,
+                       font::RIGHT);
+        }
+        if (a.player.paused()) {
+            // Pausezeichen
+            gfx::rounded_rect(pk::SCREEN_W / 2 - 34, pk::SCREEN_H / 2 - 50, 24, 100, 6, rgb(0xffffff, 0.9f));
+            gfx::rounded_rect(pk::SCREEN_W / 2 + 10, pk::SCREEN_H / 2 - 50, 24, 100, 6, rgb(0xffffff, 0.9f));
+        }
+        if (a.seek_target >= 0) {
+            double d = a.seek_target - a.player.position();
+            char b[32];
+            snprintf(b, sizeof b, "%s%s", d >= 0 ? "+" : "-", titles::clock_text(std::fabs(d)).c_str());
+            font::draw(f.bold, 40, b, pk::SCREEN_W / 2, pk::SCREEN_H / 2 - 24, theme::TEXT, font::CENTER);
+        }
+        hints({{"x", a.player.paused() ? "Abspielen" : "Pause"}, {"s", "Ton / Untertitel"}, {"o", "Beenden"}});
+    }
+    if (a.stats) {
+        std::string s = a.player.stats();
+        gfx::rounded_rect(80, 180, font::width(f.regular, 24, s) + 40, 50, 8, rgb(0, 0.7f));
+        font::draw(f.regular, 24, s, 100, 190, theme::TEXT);
+    }
+}
+
+void player_input(App &a) {
+    pk::Input &in = a.input;
+    Player &p = a.player;
+    if (in.pressed(pk::BTN_CIRCLE)) {
+        if (a.seek_target >= 0) {
+            a.seek_target = -1;
+            return;
+        }
+        stop_playback(a);
+        return;
+    }
+    if (p.state() == Player::ENDED) {
+        a.lib.set_progress(a.play_path, p.duration(), p.duration());
+        int next = a.next_episode;
+        a.player.close();
+        a.play_path.clear();
+        a.screen = a.play_return;
+        if (a.play_return == SERIES && next >= 0) {
+            a.episode_focus = next;
+            play_episode(a, a.season_focus, next, false);
+        }
+        return;
+    }
+    if (p.state() != Player::PLAYING) return;
+    if (in.any_pressed()) a.osd_until = a.t + 4;
+    if (in.pressed(pk::BTN_CROSS)) {
+        if (a.seek_target >= 0) {
+            p.seek(a.seek_target);
+            a.seek_target = -1;
+        } else {
+            p.set_paused(!p.paused());
+        }
+    }
+    // Spulen: links/rechts 10 s, gehalten schneller; L1/R1 60 s; L2/R2 5 min.
+    double step = 0;
+    if (in.repeat(pk::BTN_RIGHT)) step = 10;
+    if (in.repeat(pk::BTN_LEFT)) step = -10;
+    if (in.repeat(pk::BTN_R1)) step = 60;
+    if (in.repeat(pk::BTN_L1)) step = -60;
+    if (in.pressed(pk::BTN_R2)) step = 300;
+    if (in.pressed(pk::BTN_L2)) step = -300;
+    if (step != 0) {
+        if (a.seek_target < 0) a.seek_target = p.position();
+        double dur = p.duration();
+        a.seek_target = std::max(0.0, std::min(dur > 0 ? dur - 2 : 1e9, a.seek_target + step));
+        a.seek_last_input = a.t;
+    }
+    // Nach kurzer Ruhe automatisch springen
+    if (a.seek_target >= 0 && a.t - a.seek_last_input > 0.9 && !in.held(pk::BTN_LEFT | pk::BTN_RIGHT | pk::BTN_L1 | pk::BTN_R1)) {
+        p.seek(a.seek_target);
+        a.seek_target = -1;
+        a.osd_until = a.t + 2.5;
+    }
+    if (in.pressed(pk::BTN_TRIANGLE)) a.stats = !a.stats;
+    if (in.pressed(pk::BTN_SQUARE)) {
+        // Erst Ton, dann Untertitel in einer Liste
+        auto at = p.audio_tracks();
+        auto stt = p.subtitle_tracks();
+        std::vector<std::string> items;
+        std::vector<std::pair<int, int>> map;  // (Art, Stream) 0=Ton 1=UT
+        int checked = -1;
+        for (auto &t : at) {
+            if (t.stream == p.audio_track()) checked = (int)items.size();
+            items.push_back("Ton: " + t.label);
+            map.push_back({0, t.stream});
+        }
+        items.push_back("Untertitel: Aus");
+        map.push_back({1, -1});
+        for (auto &t : stt) {
+            items.push_back("Untertitel: " + t.label);
+            map.push_back({1, t.stream});
+        }
+        p.set_paused(true);
+        show_menu(a, "Ton und Untertitel", items, checked, [&a, map](int i) {
+            if (i >= 0) {
+                if (map[i].first == 0) a.player.select_audio(map[i].second);
+                else a.player.select_subtitle(map[i].second);
+                show_toast(a, a.menu.items[i]);
+            }
+            a.player.set_paused(false);
+        });
+    }
+    save_position(a);
+}
+
+// --- Einstellungen ------------------------------------------------------------------
+
+enum SettingRow { SR_USER, SR_PASS, SR_TEST, SR_REFRESH, SR_TMDB, SR_CLEAR, SR_COUNT };
+
+void redraw(void *);
+
+bool edit_text(App &a, const std::string &title, std::string &value, pk::KeyboardKind kind, bool password) {
+    std::string v = value;
+    int r = pk::keyboard(title, v, kind, password, 128, redraw, nullptr);
+    a.input.swallow();
+    if (r == 1) {
+        value = v;
+        return true;
+    }
+    return false;
+}
+
+void draw_settings(App &a) {
+    auto &f = theme::fonts();
+    theme::header("Einstellungen");
+    const float x = 300, w = pk::SCREEN_W - 600, h = 88;
+    float y = 200;
+    std::string pass_mask(a.lib.cfg.pass.size(), '*');
+    if (pass_mask.size() > 16) pass_mask.resize(16);
+    std::string scan = a.lib.cached_at ? std::to_string(a.lib.movies.size()) + " Filme, " +
+                                             std::to_string(a.lib.series.size()) + " Serien"
+                                       : "noch nie";
+    std::string tmdb = a.lib.cfg.tmdb_key.empty() ? "nicht gesetzt" : "gesetzt";
+    struct Row {
+        const char *label;
+        std::string value;
+        bool enabled;
+    } rows[SR_COUNT] = {
+        {"HiDrive-Benutzername", a.lib.cfg.user.empty() ? "nicht gesetzt" : a.lib.cfg.user, true},
+        {"HiDrive-Passwort", a.lib.cfg.pass.empty() ? "nicht gesetzt" : pass_mask, true},
+        {"Anmeldung prüfen", a.checking ? "prüfe …" : "", a.lib.cfg.configured()},
+        {"Bibliothek neu einlesen", a.lib.scanning ? "läuft …" : scan, a.lib.cfg.configured()},
+        {"TMDB-API-Schlüssel", tmdb, true},
+        {"Bild-Cache leeren", "", true},
+    };
+    for (int i = 0; i < SR_COUNT; i++) {
+        theme::list_row(x, y, w, h, rows[i].label, rows[i].value, i == a.setting_focus, a.t, rows[i].enabled);
+        y += h + 12;
+    }
+    y += 30;
+    std::string note =
+        "HiFlix liest Filme aus /Pigflix/Filme und Serien aus /Pigflix/Serien in deinem HiDrive "
+        "(wie PigFlix). Benutzername und Passwort sind die HiDrive-Zugangsdaten; sie werden nur "
+        "auf dieser Konsole gespeichert.";
+    if (!a.lib.status.empty()) note = "Letzter Fehler: " + a.lib.status;
+    font::draw_wrapped(f.regular, 26, note, x, y, w, theme::TEXT_FAINT, 4);
+    hints({{"x", "Auswählen"}, {"o", "Zurück"}});
+}
+
+void settings_input(App &a) {
+    pk::Input &in = a.input;
+    if (in.repeat(pk::BTN_UP)) a.setting_focus = (a.setting_focus + SR_COUNT - 1) % SR_COUNT;
+    if (in.repeat(pk::BTN_DOWN)) a.setting_focus = (a.setting_focus + 1) % SR_COUNT;
+    if (in.pressed(pk::BTN_CIRCLE)) {
+        a.screen = HOME;
+        return;
+    }
+    if (!in.pressed(pk::BTN_CROSS)) return;
+    Config &c = a.lib.cfg;
+    switch (a.setting_focus) {
+    case SR_USER:
+        if (edit_text(a, "HiDrive-Benutzername", c.user, pk::KB_MAIL, false)) a.lib.save_config();
+        break;
+    case SR_PASS:
+        if (edit_text(a, "HiDrive-Passwort", c.pass, pk::KB_TEXT, true)) {
+            a.lib.save_config();
+            if (c.configured() && a.lib.movies.empty() && a.lib.series.empty()) {
+                a.setting_focus = SR_TEST;
+            }
+        }
+        break;
+    case SR_TEST:
+        if (!c.configured() || a.checking) break;
+        a.checking = true;
+        check_login(c, [&a](std::string err) {
+            a.checking = false;
+            if (err.empty()) {
+                show_toast(a, "Anmeldung erfolgreich");
+                if (a.lib.movies.empty() && a.lib.series.empty()) a.lib.refresh();
+            } else {
+                show_dialog(a, "Anmeldung fehlgeschlagen", err, {"OK"});
+            }
+        });
+        break;
+    case SR_REFRESH:
+        if (!c.configured()) break;
+        a.lib.refresh([&a]() {
+            if (!a.lib.status.empty()) show_dialog(a, "Einlesen fehlgeschlagen", a.lib.status, {"OK"});
+            else show_toast(a, std::to_string(a.lib.movies.size()) + " Filme und " + std::to_string(a.lib.series.size()) +
+                                   " Serien gefunden");
+        });
+        break;
+    case SR_TMDB:
+        if (edit_text(a, "TMDB-API-Schlüssel (v3)", c.tmdb_key, pk::KB_TEXT, false)) {
+            a.lib.save_config();
+            for (auto *l : {&a.lib.movies, &a.lib.series})
+                for (auto &i : *l) i.tried = 0;
+            a.lib.refresh();
+        }
+        break;
+    case SR_CLEAR:
+        show_dialog(a, "Bild-Cache leeren", "Alle zwischengespeicherten Poster und Hintergründe löschen?",
+                    {"Löschen", "Abbrechen"}, [&a](int b) {
+                        if (b != 0) return;
+                        // Dateien liegen flach im Cache-Ordner
+                        std::string dir = pk::data_path("cache");
+                        int n = 0;
+                        if (DIR *d = opendir(dir.c_str())) {
+                            while (dirent *e = readdir(d)) {
+                                if (e->d_name[0] == '.') continue;
+                                if (unlink((dir + "/" + e->d_name).c_str()) == 0) n++;
+                            }
+                            closedir(d);
+                        }
+                        show_toast(a, std::to_string(n) + " Dateien gelöscht");
+                    });
+        break;
+    }
+}
+
+// --- Startseite: Eingabe ----------------------------------------------------------
+
+void open_item(App &a, const Item &it) {
+    a.current = it;
+    a.detail_focus = 0;
+    if (it.series) {
+        a.screen = SERIES;
+        load_seasons(a);
+    } else {
+        a.screen = DETAIL;
+    }
+}
+
+void home_input(App &a) {
+    pk::Input &in = a.input;
+    const int n = (int)a.visible.size();
+    int &fc = a.focus[a.tab];
+    if (in.pressed(pk::BTN_L1) || in.pressed(pk::BTN_R1)) {
+        a.tab = (Tab)((a.tab + (in.pressed(pk::BTN_R1) ? 1 : TAB_COUNT - 1)) % TAB_COUNT);
+        a.visible_key.clear();
+        rebuild_visible(a);
+        return;
+    }
+    if (n > 0) {
+        if (a.coverflow) {
+            if (in.repeat(pk::BTN_LEFT) && fc > 0) fc--;
+            if (in.repeat(pk::BTN_RIGHT) && fc < n - 1) fc++;
+            if (in.repeat(pk::BTN_UP)) fc = std::max(0, fc - 10);
+            if (in.repeat(pk::BTN_DOWN)) fc = std::min(n - 1, fc + 10);
+        } else {
+            if (in.repeat(pk::BTN_LEFT) && fc % COLS > 0) fc--;
+            if (in.repeat(pk::BTN_RIGHT) && fc % COLS < COLS - 1 && fc < n - 1) fc++;
+            if (in.repeat(pk::BTN_UP) && fc >= COLS) fc -= COLS;
+            if (in.repeat(pk::BTN_DOWN) && fc / COLS < (n - 1) / COLS) fc = std::min(n - 1, fc + COLS);
+        }
+        if (in.pressed(pk::BTN_CROSS)) {
+            if (const Item *it = focused_item(a)) open_item(a, *it);
+            return;
+        }
+    }
+    if (in.pressed(pk::BTN_TRIANGLE)) {
+        a.coverflow = !a.coverflow;
+        a.flow[a.tab] = (float)fc;
+        a.lib.cfg.coverflow = a.coverflow;
+        a.lib.save_config();
+    }
+    if (in.pressed(pk::BTN_SQUARE)) {
+        std::string q = a.filter;
+        if (edit_text(a, "Suchen", q, pk::KB_TEXT, false)) {
+            a.filter = q;
+            a.focus[a.tab] = 0;
+            a.visible_key.clear();
+        }
+    }
+    if (in.pressed(pk::BTN_OPTIONS)) {
+        std::vector<std::string> items;
+        for (int i = 0; i < SORT_COUNT; i++) items.push_back(std::string("Sortieren: ") + SORT_NAMES[i]);
+        items.push_back("Bibliothek neu einlesen");
+        items.push_back("Einstellungen");
+        show_menu(a, "Optionen", items, a.sort, [&a](int i) {
+            if (i < 0) return;
+            if (i < SORT_COUNT) {
+                a.sort = (Sort)i;
+                a.visible_key.clear();
+            } else if (i == SORT_COUNT) {
+                a.lib.refresh([&a]() {
+                    if (!a.lib.status.empty()) show_dialog(a, "Einlesen fehlgeschlagen", a.lib.status, {"OK"});
+                });
+            } else {
+                a.screen = SETTINGS;
+                a.setting_focus = 0;
+            }
+        });
+    }
+    if (in.pressed(pk::BTN_CIRCLE) && !a.filter.empty()) {
+        a.filter.clear();
+        a.visible_key.clear();
+    }
+}
+
+void draw_home(App &a) {
+    rebuild_visible(a);
+    auto &f = theme::fonts();
+    if (!a.lib.cfg.configured()) {
+        draw_tabs(a);
+        theme::center_message("Willkommen bei HiFlix",
+                              "Melde dich mit deinen HiDrive-Zugangsdaten an. Filme und Serien werden aus "
+                              "/Pigflix/Filme und /Pigflix/Serien gelesen.");
+        hints({{"x", "Anmelden"}});
+        return;
+    }
+    if (a.visible.empty()) {
+        draw_tabs(a);
+        if (a.lib.scanning) theme::center_message("Bibliothek wird eingelesen …", "", true, a.t);
+        else if (!a.filter.empty()) theme::center_message("Keine Treffer für \"" + a.filter + "\"");
+        else if (!a.lib.status.empty()) theme::center_message("HiDrive nicht erreichbar", a.lib.status);
+        else theme::center_message(a.tab == TAB_MOVIES ? "Keine Filme gefunden" : "Keine Serien gefunden",
+                                   "Lege Videos in /Pigflix/Filme bzw. Serienordner in /Pigflix/Serien ab.");
+        hints({{"opt", "Optionen"}, {"L1", ""}, {"R1", "Filme / Serien"}});
+        return;
+    }
+    if (a.coverflow) draw_coverflow(a);
+    else draw_grid(a);
+    draw_tabs(a);
+    std::vector<std::pair<std::string, std::string>> h = {{"x", "Öffnen"},
+                                                          {"t", a.coverflow ? "Raster" : "Coverflow"},
+                                                          {"s", "Suchen"},
+                                                          {"opt", "Optionen"}};
+    if (!a.filter.empty()) h.push_back({"o", "Suche löschen"});
+    hints(h);
+    (void)f;
+}
+
+// --- Menü / Dialog ----------------------------------------------------------------------
+
+void draw_menu(App &a) {
+    auto &f = theme::fonts();
+    Menu &m = a.menu;
+    gfx::rect(0, 0, pk::SCREEN_W, pk::SCREEN_H, rgb(0, 0.45f));
+    const float w = 760, row = 72;
+    const int max_rows = 9;
+    int rows = std::min((int)m.items.size(), max_rows);
+    float h = 120 + rows * row + 30;
+    float x = pk::SCREEN_W - w - 0, y = 0;
+    // Seitenleiste rechts wie das PS4-Optionsmenü
+    gfx::rect(x, y, w, pk::SCREEN_H, rgb(0x0b1d3f, 0.97f));
+    gfx::hfade(x - 40, 0, 40, pk::SCREEN_H, rgb(0), 0, 0.4f);
+    font::draw(f.bold, 36, m.title, x + 56, 120, theme::TEXT);
+    int first = std::max(0, std::min(m.focus - max_rows / 2, (int)m.items.size() - max_rows));
+    float ry = 200;
+    for (int i = first; i < std::min((int)m.items.size(), first + max_rows); i++) {
+        bool on = i == m.focus;
+        if (on) gfx::rect(x, ry, w, row, rgb(0xffffff, 0.16f));
+        if (i == m.checked) {
+            gfx::rounded_rect(x + 40, ry + row / 2 - 7, 14, 14, 7, theme::ACCENT);
+        }
+        font::draw(f.regular, 30, font::ellipsize(f.regular, 30, m.items[i], w - 140), x + 76, ry + 18,
+                   on ? theme::TEXT : theme::TEXT_DIM);
+        if (on) theme::focus_frame(x + 8, ry + 2, w - 16, row - 4, 4, a.t);
+        ry += row;
+    }
+    (void)h;
+    theme::hints({{"x", "Auswählen"}, {"o", "Zurück"}});
+}
+
+bool overlay_input(App &a) {
+    pk::Input &in = a.input;
+    if (a.dialog.open) {
+        Dialog &d = a.dialog;
+        int nb = (int)d.buttons.size();
+        if (in.repeat(pk::BTN_LEFT) && d.focus > 0) d.focus--;
+        if (in.repeat(pk::BTN_RIGHT) && d.focus < nb - 1) d.focus++;
+        int result = -2;
+        if (in.pressed(pk::BTN_CROSS)) result = d.focus;
+        if (in.pressed(pk::BTN_CIRCLE)) result = -1;
+        if (result != -2) {
+            auto done = d.done;
+            d.open = false;
+            if (done) done(result);
+        }
+        return true;
+    }
+    if (a.menu.open) {
+        Menu &m = a.menu;
+        int n = (int)m.items.size();
+        if (in.repeat(pk::BTN_UP)) m.focus = (m.focus + n - 1) % n;
+        if (in.repeat(pk::BTN_DOWN)) m.focus = (m.focus + 1) % n;
+        int result = -2;
+        if (in.pressed(pk::BTN_CROSS)) result = m.focus;
+        if (in.pressed(pk::BTN_CIRCLE) || in.pressed(pk::BTN_OPTIONS)) result = -1;
+        if (result != -2) {
+            auto done = m.done;
+            m.open = false;
+            if (done) done(result);
+        }
+        return true;
+    }
+    return false;
+}
+
+// --- Rahmen -------------------------------------------------------------------------
+
+void draw(App &a) {
+    gfx::begin(a.screen == PLAYER ? rgb(0) : theme::BG_BOTTOM);
+    if (a.screen != PLAYER) theme::background(a.t);
+    switch (a.screen) {
+    case HOME: draw_home(a); break;
+    case DETAIL: draw_detail(a); break;
+    case SERIES: draw_series(a); break;
+    case PLAYER: draw_player(a); break;
+    case SETTINGS: draw_settings(a); break;
+    }
+    if (a.menu.open) draw_menu(a);
+    if (a.t < a.toast_until) {
+        auto &f = theme::fonts();
+        float w = font::width(f.regular, 30, a.toast) + 80;
+        gfx::rounded_rect((pk::SCREEN_W - w) / 2, pk::SCREEN_H - 250, w, 70, 35, rgb(0x0b1c3a, 0.94f));
+        font::draw(f.regular, 30, a.toast, pk::SCREEN_W / 2, pk::SCREEN_H - 233, theme::TEXT, font::CENTER);
+    }
+    if (a.dialog.open) theme::dialog(a.dialog.title, a.dialog.text, a.dialog.buttons, a.dialog.focus, a.t);
+    gfx::end();
+}
+
+void redraw(void *) {
+    App &a = *g_app;
+    double now = pk::now();
+    a.dt = (float)std::min(0.1, now - a.t);
+    a.t = now;
+    jobs::run_main();
+    images::frame(a.t);
+    draw(a);
+    pk::present();
+}
+
+bool handle_input(App &a) {
+    if (overlay_input(a)) return true;
+    pk::Input &in = a.input;
+    switch (a.screen) {
+    case HOME:
+        if (!a.lib.cfg.configured() && in.pressed(pk::BTN_CROSS)) {
+            a.screen = SETTINGS;
+            a.setting_focus = SR_USER;
+            return true;
+        }
+        if (in.pressed(pk::BTN_CIRCLE) && a.filter.empty()) {
+            show_dialog(a, "HiFlix beenden?", "", {"Beenden", "Abbrechen"}, [](int b) {
+                if (b == 0) g_app->screen = (Screen)-1;
+            });
+            return true;
+        }
+        home_input(a);
+        break;
+    case DETAIL: {
+        auto b = movie_buttons(a);
+        if (in.repeat(pk::BTN_LEFT) && a.detail_focus > 0) a.detail_focus--;
+        if (in.repeat(pk::BTN_RIGHT) && a.detail_focus < (int)b.size() - 1) a.detail_focus++;
+        if (in.pressed(pk::BTN_CROSS)) b[std::min(a.detail_focus, (int)b.size() - 1)].action();
+        if (in.pressed(pk::BTN_CIRCLE)) a.screen = HOME;
+        break;
+    }
+    case SERIES:
+        if (in.pressed(pk::BTN_CIRCLE)) {
+            if (a.in_episodes) a.in_episodes = false;
+            else a.screen = HOME;
+            break;
+        }
+        if (a.seasons.empty()) break;
+        if (!a.in_episodes) {
+            int ns = (int)a.seasons.size();
+            if (in.repeat(pk::BTN_LEFT) && a.season_focus > 0) {
+                a.season_focus--;
+                a.episode_focus = 0;
+                a.episode_scroll = 0;
+            }
+            if (in.repeat(pk::BTN_RIGHT) && a.season_focus < ns - 1) {
+                a.season_focus++;
+                a.episode_focus = 0;
+                a.episode_scroll = 0;
+            }
+            if (in.pressed(pk::BTN_DOWN) || in.pressed(pk::BTN_CROSS)) a.in_episodes = true;
+        } else {
+            int ne = (int)a.seasons[a.season_focus].episodes.size();
+            if (in.repeat(pk::BTN_UP)) {
+                if (a.episode_focus > 0) a.episode_focus--;
+                else a.in_episodes = false;
+            }
+            if (in.repeat(pk::BTN_DOWN) && a.episode_focus < ne - 1) a.episode_focus++;
+            if (in.pressed(pk::BTN_L1) && a.season_focus > 0) {
+                a.season_focus--;
+                a.episode_focus = 0;
+            }
+            if (in.pressed(pk::BTN_R1) && a.season_focus < (int)a.seasons.size() - 1) {
+                a.season_focus++;
+                a.episode_focus = 0;
+            }
+            if (in.pressed(pk::BTN_CROSS)) play_episode(a, a.season_focus, a.episode_focus, true);
+            if (in.pressed(pk::BTN_SQUARE)) play_episode(a, a.season_focus, a.episode_focus, false);
+            if (in.pressed(pk::BTN_TRIANGLE)) {
+                const Episode &e = a.seasons[a.season_focus].episodes[a.episode_focus];
+                const Progress *p = a.lib.progress_for(e.path);
+                if (p && p->watched()) {
+                    a.lib.progress.erase(e.path);
+                    a.lib.save_progress();
+                } else {
+                    a.lib.set_progress(e.path, 1, 1);
+                }
+            }
+        }
+        break;
+    case PLAYER: player_input(a); break;
+    case SETTINGS: settings_input(a); break;
+    }
+    return (int)a.screen >= 0;
+}
+
+}  // namespace
+
+int main() {
+    pk::AppInfo info{"HiFlix", "/data/hiflix"};
+    if (!pk::init(info)) return 1;
+    if (!gfx::init()) return 1;
+    theme::Fonts fonts;
+    theme::load(fonts);
+    http::init();
+
+    static App app;
+    g_app = &app;
+    App &a = app;
+    a.t = pk::now();
+    a.lib.load();
+    a.coverflow = a.lib.cfg.coverflow;
+    // Bibliothek beim Start auffrischen (Cache wird sofort gezeigt)
+    if (a.lib.cfg.configured()) a.lib.refresh();
+
+    while (!pk::should_quit()) {
+        a.input.update(pk::poll(), pk::now());
+        if (!handle_input(a)) break;
+        if ((int)a.screen < 0) break;
+        redraw(nullptr);
+    }
+    if (a.screen == PLAYER) save_position(a, true);
+    a.player.close();
+    pk::shutdown();
+    return 0;
+}

@@ -1,5 +1,6 @@
 #include "gfx.h"
 
+#include "gfx_soft.h"
 #include "gl.h"
 #include "pk.h"
 
@@ -35,6 +36,7 @@ int g_calls = 0, g_last_calls = 0;
 std::vector<Clip> g_clips;
 std::vector<float> g_opacity{1.0f};
 std::map<uint32_t, Texture> g_ramps_v, g_ramps_h;
+bool g_soft = false;  // Software-Zeichenweg (kein Piglet)
 
 bool load(Program &p, const char *frag) {
     p.id = pk::load_program("swordfish/vpBasic.vert", frag);
@@ -146,6 +148,11 @@ const Texture &ramp(std::map<uint32_t, Texture> &cache, const Color &c, bool hor
 inline float ramp_coord(float a) { return std::clamp(a, 0.0f, 1.0f) * 255.0f / 256.0f + 0.5f / 256.0f; }
 
 void apply_clip() {
+    if (g_soft) {
+        if (g_clips.empty()) soft::set_clip(false, 0, 0, 0, 0);
+        else soft::set_clip(true, g_clips.back().x, g_clips.back().y, g_clips.back().w, g_clips.back().h);
+        return;
+    }
     flush();
     if (g_clips.empty()) {
         glDisable(GL_SCISSOR_TEST);
@@ -172,6 +179,7 @@ Color mix(const Color &a, const Color &b, float t) {
 }
 
 Texture texture_create(int w, int h, const uint8_t *rgba, bool smooth) {
+    if (g_soft) return soft::texture_create(w, h, rgba);
     Texture t;
     t.w = w;
     t.h = h;
@@ -188,6 +196,10 @@ Texture texture_create(int w, int h, const uint8_t *rgba, bool smooth) {
 }
 
 void texture_update(Texture &t, int w, int h, const uint8_t *rgba) {
+    if (g_soft) {
+        soft::texture_update(t, w, h, rgba);
+        return;
+    }
     if (!t.id) {
         t = texture_create(w, h, rgba);
         return;
@@ -205,6 +217,10 @@ void texture_update(Texture &t, int w, int h, const uint8_t *rgba) {
 }
 
 void texture_free(Texture &t) {
+    if (g_soft) {
+        soft::texture_free(t);
+        return;
+    }
     if (t.id) {
         flush();
         glDeleteTextures(1, &t.id);
@@ -213,6 +229,11 @@ void texture_free(Texture &t) {
 }
 
 bool init() {
+    if (uint32_t *fb = pk::soft_framebuffer()) {
+        g_soft = true;
+        pk::log("gfx: Software-Zeichenweg (%dx%d)", pk::SCREEN_W, pk::SCREEN_H);
+        return soft::init(fb, pk::SCREEN_W, pk::SCREEN_H);
+    }
     if (!load(g_prog[SOLID], "swordfish/fpSolidColor.frag") ||
         !load(g_prog[IMAGE], "swordfish/fpAlphaTexture.frag")) {
         pk::log("gfx: Shader nicht ladbar");
@@ -223,6 +244,12 @@ bool init() {
 }
 
 void begin(const Color &clear) {
+    g_clips.clear();
+    g_opacity.assign(1, 1.0f);
+    if (g_soft) {
+        soft::begin(clear);
+        return;
+    }
     int fw, fh;
     pk::framebuffer_size(fw, fh);
     glViewport(0, 0, fw, fh);
@@ -239,18 +266,33 @@ void begin(const Color &clear) {
 }
 
 void end() {
+    if (g_soft) {
+        soft::ensure_clear();  // nichts gezeichnet: trotzdem löschen
+        g_last_calls = soft::draw_calls();
+        return;
+    }
     flush();
     g_last_calls = g_calls;
 }
 
 int draw_calls() { return g_last_calls; }
 
+bool is_software() { return g_soft; }
+
+void fullscreen_gradient(const Color &top, const Color &bottom) {
+    if (g_soft) return soft::gradient(top, bottom);
+    rect(0, 0, pk::SCREEN_W, pk::SCREEN_H, bottom);
+    vfade(0, 0, pk::SCREEN_W, pk::SCREEN_H, top, 1.0f, 0.0f);
+}
+
 void rect(float x, float y, float w, float h, const Color &c) {
+    if (g_soft) return soft::rect(x, y, w, h, c.with_alpha(opacity()));
     quad(SOLID, 0, c.with_alpha(opacity()), x, y, w, h, 0, 0, 1, 1);
 }
 
 void rounded_rect(float x, float y, float w, float h, float r, const Color &col) {
     const Color c = col.with_alpha(opacity());
+    if (g_soft) return soft::rounded_rect(x, y, w, h, r, c);
     if (c.a <= 0.002f) return;
     r = std::min(r, std::min(w, h) / 2.0f);
     if (r <= 0.5f) {
@@ -268,6 +310,7 @@ void rounded_rect(float x, float y, float w, float h, float r, const Color &col)
 
 void outline(float x, float y, float w, float h, float r, float t, const Color &col) {
     const Color c = col.with_alpha(opacity());
+    if (g_soft) return soft::outline(x, y, w, h, r, t, c);
     if (c.a <= 0.002f) return;
     r = std::min(r, std::min(w, h) / 2.0f);
     // gerade Kanten
@@ -297,6 +340,7 @@ void outline(float x, float y, float w, float h, float r, float t, const Color &
 void image(const Texture &t, float x, float y, float w, float h, float alpha, float u0, float v0, float u1,
            float v1) {
     if (!t.valid()) return;
+    if (g_soft) return soft::image(t.id, x, y, w, h, alpha * opacity(), u0, v0, u1, v1);
     quad(IMAGE, t.id, Color{1, 1, 1, alpha * opacity()}, x, y, w, h, u0, v0, u1, v1);
 }
 
@@ -318,6 +362,7 @@ void image_cover(const Texture &t, float x, float y, float w, float h, float alp
 
 void image_quad(const Texture &t, const Point p[4], float alpha, float v0, float v1) {
     if (!t.valid()) return;
+    if (g_soft) return soft::image_quad(t.id, p, alpha * opacity(), v0, v1);
     const Color c{1, 1, 1, alpha * opacity()};
     if (c.a <= 0.002f) return;
     use(IMAGE, t.id, c, 6);
@@ -327,6 +372,7 @@ void image_quad(const Texture &t, const Point p[4], float alpha, float v0, float
 
 void solid_quad(const Point p[4], const Color &col) {
     const Color c = col.with_alpha(opacity());
+    if (g_soft) return soft::solid_quad(p, c);
     if (c.a <= 0.002f) return;
     use(SOLID, 0, c, 6);
     push_quad(vtxp(p[0].x, p[0].y, p[0].w, 0, 0), vtxp(p[1].x, p[1].y, p[1].w, 0, 0),
@@ -334,16 +380,19 @@ void solid_quad(const Point p[4], const Color &col) {
 }
 
 void vfade(float x, float y, float w, float h, const Color &c, float a0, float a1) {
+    if (g_soft) return soft::fade_rect(x, y, w, h, c.with_alpha(opacity()), a0, a1, true);
     quad(IMAGE, ramp(g_ramps_v, c, false).id, Color{1, 1, 1, c.a * opacity()}, x, y, w, h, 0.5f, ramp_coord(a0),
          0.5f, ramp_coord(a1));
 }
 
 void hfade(float x, float y, float w, float h, const Color &c, float a0, float a1) {
+    if (g_soft) return soft::fade_rect(x, y, w, h, c.with_alpha(opacity()), a0, a1, false);
     quad(IMAGE, ramp(g_ramps_h, c, true).id, Color{1, 1, 1, c.a * opacity()}, x, y, w, h, ramp_coord(a0), 0.5f,
          ramp_coord(a1), 0.5f);
 }
 
 void vfade_quad(const Point p[4], const Color &col, float a0, float a1) {
+    if (g_soft) return soft::fade_quad(p, col.with_alpha(opacity()), a0, a1);
     const Texture &t = ramp(g_ramps_v, col, false);
     const Color c{1, 1, 1, col.a * opacity()};
     if (c.a <= 0.002f) return;
@@ -378,6 +427,7 @@ void opacity_pop() {
 
 void textured_rect(unsigned tex, float x, float y, float w, float h, float u0, float v0, float u1, float v1,
                    float alpha) {
+    if (g_soft) return soft::image(tex, x, y, w, h, alpha * opacity(), u0, v0, u1, v1);
     quad(IMAGE, tex, Color{1, 1, 1, alpha * opacity()}, x, y, w, h, u0, v0, u1, v1);
 }
 
