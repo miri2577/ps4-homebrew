@@ -5,7 +5,7 @@
 
 PK        := ../ps4kit
 APP_NAME  := hiflix
-APP_SRCS  := src/main.cpp src/library.cpp src/titles.cpp src/net.cpp src/images.cpp src/stream.cpp src/player.cpp
+APP_SRCS  := src/main.cpp src/library.cpp src/titles.cpp src/net.cpp src/images.cpp src/stream.cpp src/player.cpp src/hwdec.cpp
 TMDB_KEY  ?= $(shell cat tmdb.key 2>/dev/null || python3 -c 'import json;print(json.load(open("$(HOME)/StreamX/secrets.json")).get("TMDB_API_KEY",""))' 2>/dev/null)
 APP_CFLAGS := -DHIFLIX_TMDB_KEY='"$(TMDB_KEY)"'
 

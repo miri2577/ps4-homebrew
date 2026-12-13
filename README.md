@@ -53,8 +53,14 @@ Bedienung:
 | OPTIONS | Sortierung, neu einlesen, Einstellungen | |
 | ◯ | zurück / Suche löschen | beenden (Position wird gemerkt) |
 
-Wiedergabe: FFmpeg dekodiert in Software auf der CPU. H.264 bis 1080p sollte flüssig laufen,
-HEVC 1080p ist grenzwertig, 4K geht nicht. Untertitel: Text-Spuren (SRT/ASS) ja, Bild-Untertitel
+Wiedergabe: H.264 (8 Bit) und HEVC (8/10 Bit) dekodiert der Hardware-Dekoder der PS4
+(libSceVideodec2). Alles andere (AV1, VP9, MPEG-2, H.264 mit 10 Bit, 4:2:2 …) und jeder Fall, in
+dem der Hardware-Dekoder nicht startet oder wiederholt Fehler meldet, läuft über FFmpeg auf der
+CPU; die Umschaltung passiert automatisch. Welcher Weg gerade läuft, zeigt △ im Player
+(„Hardware“ / „Software“) und das Log `/data/hiflix/log.txt` (Zeilen `hwdec:`). Mit einer leeren
+Datei `/data/hiflix/software-video` lässt sich der Hardware-Dekoder abschalten. Die Umrechnung
+in RGB macht weiter die CPU (etwa 5 ms je 1080p-Bild). Die Slim gibt höchstens 1080p aus.
+Ungetestet auf echter Hardware. Untertitel: Text-Spuren (SRT/ASS) ja, Bild-Untertitel
 (PGS/VobSub) noch nicht. Ton wird auf Stereo heruntergemischt.
 
 ## Bauen

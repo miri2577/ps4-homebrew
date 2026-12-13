@@ -1,5 +1,6 @@
 #include "player.h"
 
+#include "hwdec.h"
 #include "stream.h"
 #include "yuv.h"
 
@@ -8,6 +9,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
@@ -208,6 +210,14 @@ struct Player::Impl {
     AVFormatContext *fmt = nullptr;
     AVIOContext *avio = nullptr;
     AVCodecContext *vdec = nullptr, *adec = nullptr, *sdec = nullptr;
+    // Hardware-Dekoder (PS4): Pakete laufen durch mp4toannexb, vor dem ersten
+    // Paket nach Start/Sprung kommen die Parametersätze (SPS/PPS/VPS).
+    std::unique_ptr<hwdec::Decoder> hw;
+    AVBSFContext *bsf = nullptr;
+    std::vector<uint8_t> hw_ps, hw_au;
+    bool hw_need_ps = true, hw_seen_picture = false;
+    int hw_errors = 0;
+    std::atomic<bool> hw_active{false};
     int vstream = -1, astream = -1, sstream = -1;
     std::atomic<int> want_astream{-1}, want_sstream{-1};
     std::vector<Track> atracks, stracks;
@@ -356,6 +366,151 @@ struct Player::Impl {
 
     // --- Video --------------------------------------------------------------------------
 
+    // --- Hardware-Dekoder ------------------------------------------------------------
+
+    void open_hw() {
+        AVStream *st = fmt->streams[vstream];
+        if (file_exists(pk::data_path("software-video"))) {
+            pk::log("player: Hardware-Dekoder abgeschaltet (Datei software-video)");
+            return;
+        }
+        std::string why;
+        hw = hwdec::Decoder::create(st->codecpar, why);
+        if (!hw) {
+            pk::log("player: Software-Dekoder (%s)", why.c_str());
+            return;
+        }
+        const char *name = st->codecpar->codec_id == AV_CODEC_ID_H264 ? "h264_mp4toannexb" : "hevc_mp4toannexb";
+        const AVBitStreamFilter *f = av_bsf_get_by_name(name);
+        if (!f || av_bsf_alloc(f, &bsf) < 0) {
+            pk::log("player: %s fehlt - Software-Dekoder", name);
+            hw.reset();
+            return;
+        }
+        avcodec_parameters_copy(bsf->par_in, st->codecpar);
+        bsf->time_base_in = st->time_base;
+        if (av_bsf_init(bsf) < 0) {
+            pk::log("player: %s lässt sich nicht starten - Software-Dekoder", name);
+            av_bsf_free(&bsf);
+            hw.reset();
+            return;
+        }
+        // Nach der Umwandlung stehen die Parametersätze in Annex-B-Form in par_out
+        const AVCodecParameters *po = bsf->par_out;
+        if (po->extradata_size > 4 && po->extradata[0] == 0 && po->extradata[1] == 0)
+            hw_ps.assign(po->extradata, po->extradata + po->extradata_size);
+        hw_active = true;
+        pk::log("player: Hardware-Dekoder %s", hw->name());
+    }
+
+    static bool file_exists(const std::string &p) {
+        FILE *f = fopen(p.c_str(), "rb");
+        if (f) fclose(f);
+        return f != nullptr;
+    }
+
+    // Zu viele Fehler: auf Software umschalten und an der aktuellen Stelle weiter
+    void hw_give_up(const char *why) {
+        pk::log("player: Hardware-Dekoder aufgegeben (%s) - weiter in Software", why);
+        hw.reset();
+        av_bsf_free(&bsf);
+        hw_active = false;
+        if (vdec) {
+            seek_to = std::max(0.0, last_shown > 0 ? (double)last_shown : (double)discard_before);
+            seek_req = true;  // ab dem letzten Schlüsselbild neu, jetzt in Software
+        } else {
+            fail("Video lässt sich nicht dekodieren");
+        }
+    }
+
+    // Ein Paket in den Hardware-Dekoder. false = Sprung oder Abbruch.
+    bool hw_feed(AVPacket *pkt, int cur_serial, bool &delivered, SwsContext *&sws) {
+        bool keep_going = true;
+        auto out = [&](const hwdec::Picture &pic) {
+            if (!keep_going) return;
+            hw_seen_picture = true;
+            double pts = pic.pts == AV_NOPTS_VALUE ? 0 : pic.pts * av_q2d(vtb);
+            if (fmt->start_time != AV_NOPTS_VALUE) pts -= fmt->start_time / (double)AV_TIME_BASE;
+            if (pts < discard_before - 0.04) return;  // nur bis zum Sprungziel dekodiert
+            if (!deliver_picture(pic, pts, cur_serial)) keep_going = false;
+            else delivered = true;
+        };
+        if (!pkt) {  // Ende
+            hw->drain(out);
+            return keep_going;
+        }
+        if (av_bsf_send_packet(bsf, pkt) < 0) return true;
+        AVPacket *o = av_packet_alloc();
+        while (keep_going && av_bsf_receive_packet(bsf, o) == 0) {
+            const uint8_t *data = o->data;
+            size_t n = (size_t)o->size;
+            if (hw_need_ps && !hw_ps.empty()) {  // Parametersätze voranstellen
+                hw_au.assign(hw_ps.begin(), hw_ps.end());
+                hw_au.insert(hw_au.end(), o->data, o->data + o->size);
+                data = hw_au.data();
+                n = hw_au.size();
+            }
+            hw_need_ps = false;
+            int64_t ts = o->pts != AV_NOPTS_VALUE ? o->pts : o->dts;
+            if (!hw->decode(data, n, ts, out)) {
+                hw_errors++;
+                if ((!hw_seen_picture && hw_errors >= 8) || hw_errors >= 200) {
+                    av_packet_free(&o);
+                    hw_give_up("Dekoderfehler");
+                    return false;
+                }
+            }
+            av_packet_unref(o);
+        }
+        av_packet_free(&o);
+        (void)sws;
+        return keep_going;
+    }
+
+    // Ein Bild vom Hardware-Dekoder umrechnen und in den Ring legen.
+    bool deliver_picture(const hwdec::Picture &pic, double pts, int cur_serial) {
+        AVStream *st = fmt->streams[vstream];
+        const bool bt709 = st->codecpar->color_space == AVCOL_SPC_BT709 ||
+                           (st->codecpar->color_space == AVCOL_SPC_UNSPECIFIED && pic.h >= 720);
+        const bool full = st->codecpar->color_range == AVCOL_RANGE_JPEG;
+        return deliver_with(pic.w, pic.h, pts, cur_serial, st->codecpar->sample_aspect_ratio, [&](uint8_t *rgba) {
+            yuv::Coef c = yuv::coef(bt709, full);
+            if (pic.bits > 8) yuv::convert_sp<uint16_t>(pic.y, pic.uv, pic.pitch, rgba, pic.w * 4, pic.w, pic.h, c);
+            else yuv::convert_sp<uint8_t>(pic.y, pic.uv, pic.pitch, rgba, pic.w * 4, pic.w, pic.h, c);
+        });
+    }
+
+    // Platz im Ring abwarten, convert(rgba) füllen lassen, Bild freigeben.
+    template <typename Fn>
+    bool deliver_with(int w, int h, double pts, int cur_serial, AVRational sar, Fn convert) {
+        Frame *slot = nullptr;
+        while (!abort && serial == cur_serial) {
+            {
+                jobs::Lock l(m);
+                if (!ring[ring_write].ready) {
+                    slot = &ring[ring_write];
+                    break;
+                }
+            }
+            usleep(3000);
+        }
+        if (!slot || serial != cur_serial) return false;
+        double t0 = pk::now();
+        slot->rgba.resize((size_t)w * h * 4);
+        convert(slot->rgba.data());
+        convert_ms = convert_ms * 0.9 + (pk::now() - t0) * 1000 * 0.1;
+        jobs::Lock l(m);
+        slot->w = w;
+        slot->h = h;
+        slot->pts = pts;
+        slot->serial = cur_serial;
+        slot->ready = true;
+        ring_write = (ring_write + 1) % RING;
+        if (sar.num > 0 && sar.den > 0) sar_aspect = (float)(w * av_q2d(sar) / h);
+        else sar_aspect = (float)w / h;
+        return true;
+    }
+
     // Ein dekodiertes Bild umrechnen und in den Ring legen.
     // false = Sprung oder Abbruch während des Wartens.
     bool deliver(AVFrame *f, double pts, int cur_serial, SwsContext *&sws) {
@@ -415,7 +570,12 @@ struct Player::Impl {
             Pkt k;
             if (!vq.pop(k, abort)) continue;
             if (!k.p && !k.eof) {  // Spulmarke
-                avcodec_flush_buffers(vdec);
+                if (vdec) avcodec_flush_buffers(vdec);
+                if (hw) {
+                    hw->reset();
+                    av_bsf_flush(bsf);
+                    hw_need_ps = true;
+                }
                 cur_serial = k.serial;
                 av_frame_unref(held);
                 have_held = delivered = false;
@@ -425,6 +585,17 @@ struct Player::Impl {
                 continue;
             }
             if (k.serial != cur_serial) {
+                if (k.p) av_packet_free(&k.p);
+                continue;
+            }
+            if (hw) {
+                bool ok = hw_feed(k.p, cur_serial, delivered, sws);
+                const bool eof = !k.p;
+                if (k.p) av_packet_free(&k.p);
+                if (eof && ok) vdone = true;
+                continue;
+            }
+            if (!vdec) {
                 if (k.p) av_packet_free(&k.p);
                 continue;
             }
@@ -655,7 +826,8 @@ struct Player::Impl {
             fail("Keine Videospur gefunden");
             return;
         }
-        if (!open_codec(vstream, vdec, true)) {
+        open_hw();
+        if (!open_codec(vstream, vdec, true) && !hw) {
             fail(std::string("Videoformat nicht unterstützt: ") +
                  avcodec_get_name(fmt->streams[vstream]->codecpar->codec_id));
             return;
@@ -714,6 +886,8 @@ struct Player::Impl {
         vq.clear();
         aq.clear();
         sq.clear();
+        hw.reset();
+        av_bsf_free(&bsf);
         avcodec_free_context(&vdec);
         avcodec_free_context(&adec);
         avcodec_free_context(&sdec);
@@ -901,8 +1075,8 @@ std::string Player::stats() const {
     if (!d_) return "";
     char buf[256];
     double ahead = d_->stream ? d_->stream->buffered_ahead() : 0;
-    snprintf(buf, sizeof buf, "Bilder %d  verworfen %d  Umrechnung %.1f ms  Puffer %.0f MB  A/V %+.0f ms",
-             d_->shown.load(), d_->dropped.load(), d_->convert_ms.load(), ahead,
+    snprintf(buf, sizeof buf, "%s  Bilder %d  verworfen %d  Umrechnung %.1f ms  Puffer %.0f MB  A/V %+.0f ms",
+             d_->hw_active ? "Hardware" : "Software", d_->shown.load(), d_->dropped.load(), d_->convert_ms.load(), ahead,
              (d_->last_shown - d_->clock()) * 1000);
     return buf;
 }
