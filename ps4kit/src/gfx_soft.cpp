@@ -600,17 +600,36 @@ void image_quad(unsigned id, const Point p[4], float alpha, float v0, float v1) 
     });
 }
 
+// Konvexes Viereck (auch entartet zum Dreieck) zeilenweise füllen.
 void solid_quad(const Point p[4], const Color &c) {
     ensure_clear();
     if (c.a <= 0.002f) return;
     g_calls++;
     const uint32_t col = pack(c);
     const uint32_t a = (uint32_t)alpha256(c.a);
-    each_row_in_quad(p, [&](int y, int x0, int n, const float *, const float *) {
-        uint32_t *dst = g_fb + (size_t)y * g_w + x0;
-        if (a >= 256) std::fill(dst, dst + n, col);
-        else blend_const(dst, n, col, a);
-    });
+    float miny = p[0].y, maxy = p[0].y;
+    for (int i = 1; i < 4; i++) {
+        miny = std::min(miny, p[i].y);
+        maxy = std::max(maxy, p[i].y);
+    }
+    const int y0 = std::max(g_cy0, (int)std::floor(miny)), y1 = std::min(g_cy1, (int)std::ceil(maxy));
+    for (int y = y0; y < y1; y++) {
+        const float py = y + 0.5f;
+        float lo = 1e9f, hi = -1e9f;
+        for (int i = 0; i < 4; i++) {
+            const Point &e0 = p[i], &e1 = p[(i + 1) & 3];
+            if ((py < e0.y) == (py < e1.y)) continue;  // Kante schneidet die Zeile nicht
+            const float x = e0.x + (py - e0.y) * (e1.x - e0.x) / (e1.y - e0.y);
+            lo = std::min(lo, x);
+            hi = std::max(hi, x);
+        }
+        if (lo > hi) continue;
+        int xa = std::max(g_cx0, (int)std::lround(lo)), xb = std::min(g_cx1, (int)std::lround(hi));
+        if (xa >= xb) continue;
+        uint32_t *dst = g_fb + (size_t)y * g_w + xa;
+        if (a >= 256) std::fill(dst, dst + (xb - xa), col);
+        else blend_const(dst, xb - xa, col, a);
+    }
 }
 
 void fade_quad(const Point p[4], const Color &c, float a0, float a1) {

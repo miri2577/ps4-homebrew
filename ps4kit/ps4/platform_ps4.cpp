@@ -284,7 +284,10 @@ uint32_t poll() {
     if (g_pad < 0) return 0;
     OrbisPadData d;
     memset(&d, 0, sizeof d);
-    if (scePadReadState(g_pad, &d) != 0 || !d.connected) return 0;
+    // "connected" nicht prüfen: shadPS4 meldet ohne echten Controller nicht
+    // verbunden, liefert aber die Tastatur als Tasten.
+    if (scePadReadState(g_pad, &d) != 0) return 0;
+    if (!d.connected && d.buttons == 0 && d.leftStick.x == 0 && d.leftStick.y == 0) return 0;
     uint32_t b = d.buttons, held = 0;
     if (b & ORBIS_PAD_BUTTON_UP) held |= BTN_UP;
     if (b & ORBIS_PAD_BUTTON_DOWN) held |= BTN_DOWN;
@@ -300,6 +303,8 @@ uint32_t poll() {
     if (b & ORBIS_PAD_BUTTON_R2) held |= BTN_R2;
     if (b & ORBIS_PAD_BUTTON_OPTIONS) held |= BTN_OPTIONS;
     // Linker Stick wie Steuerkreuz
+    // Stick nur auswerten, wenn er Werte liefert (0,0 = keine Daten, nicht "ganz links oben")
+    if (d.leftStick.x == 0 && d.leftStick.y == 0) return held;
     int sx = (int)d.leftStick.x - 128, sy = (int)d.leftStick.y - 128;
     if (sx < -64) held |= BTN_LEFT;
     if (sx > 64) held |= BTN_RIGHT;
