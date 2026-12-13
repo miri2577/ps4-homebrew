@@ -94,5 +94,5 @@ Tasten am PC: Pfeile, Enter = ✕, Escape/Rücktaste = ◯, T = △, S = □, Q/
 ## Lizenz
 
 MIT, siehe [LICENSE](LICENSE). Fremdkomponenten (stb, SQLite, Schrift Inter, FFmpeg) behalten
-ihre eigenen Lizenzen, aufgeführt am Ende von LICENSE. Die Anbindung an libSceVideodec2 folgt
+ihre eigenen Lizenzen, aufgeführt in [THIRD-PARTY.md](THIRD-PARTY.md). Die Anbindung an libSceVideodec2 folgt
 dem jaja-video-player (MIT) und den nachgebauten Strukturen von shadPS4.

@@ -19,11 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----------------------------------------------------------------------------
-Third-party components keep their own licenses:
-
-- ps4kit/third_party/stb_image.h, stb_truetype.h: public domain / MIT (Sean Barrett)
-- ps4kit/third_party/sqlite3.c, sqlite3.h: public domain (SQLite)
-- ps4kit/assets/Inter-*.ttf: SIL Open Font License 1.1, see Inter-LICENSE.txt
-- FFmpeg (linked into HiFlix, built by hiflix/tools/build-ffmpeg-ps4.sh): LGPL 2.1 or later
