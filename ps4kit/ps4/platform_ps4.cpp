@@ -1,0 +1,389 @@
+// PS4-Variante der Plattformschicht.
+//
+// Grafik über Piglet (Sonys GLES2 im System) mit vorkompilierten
+// Systemshadern. Ablauf und Speicherwerte nach den OpenOrbis-Beispielen und
+// erprobten Homebrew-Projekten (Stremio PS4 / Jellyfin PS4, FW 11.02).
+#include "../src/gl.h"
+#include "../src/pk.h"
+
+#include <orbis/CommonDialog.h>
+#include <orbis/ImeDialog.h>
+#include <orbis/Pad.h>
+#include <orbis/Sysmodule.h>
+#include <orbis/UserService.h>
+#include <orbis/libkernel.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <pthread.h>
+#include <string>
+#include <sys/stat.h>
+
+// Tabelle der vorkompilierten Shader in libScePrecompiledShaders.
+struct PkPrecompiledShader {
+    char *ident;
+    unsigned char hash[16];
+    uint64_t len;
+    unsigned char *code;
+};
+extern "C" PkPrecompiledShader scePrecompiledShaderEntries[];
+
+// FFmpeg & Co. starten Threads mit dem Standard-Stack - der ist auf der PS4
+// klein. Jeder Thread ohne eigene Attribute bekommt 2 MB (ld --wrap).
+extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+extern "C" int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    if (attr) return __real_pthread_create(t, attr, fn, arg);
+    pthread_attr_t own;
+    pthread_attr_init(&own);
+    pthread_attr_setstacksize(&own, 2 * 1024 * 1024);
+    int rc = __real_pthread_create(t, &own, fn, arg);
+    pthread_attr_destroy(&own);
+    return rc;
+}
+
+namespace pk {
+
+namespace {
+
+std::string g_name = "app", g_data;
+FILE *g_log = nullptr;
+pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+EGLDisplay g_display = EGL_NO_DISPLAY;
+EGLSurface g_surface = EGL_NO_SURFACE;
+EGLContext g_context = EGL_NO_CONTEXT;
+int g_pad = -1;
+int g_user = -1;
+double g_last = 0;
+std::map<std::string, PkPrecompiledShader *> g_shaders;
+
+GLuint load_binary(GLenum type, const char *name) {
+    auto it = g_shaders.find(name);
+    if (it == g_shaders.end()) {
+        log("Systemshader %s fehlt", name);
+        return 0;
+    }
+    GLuint sh = glCreateShader(type);
+    glShaderBinary(1, &sh, 0, it->second->code, (GLsizei)it->second->len);
+    if (glGetError() != GL_NO_ERROR) {
+        log("glShaderBinary(%s) fehlgeschlagen", name);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+bool init_gpu() {
+    const std::string lib = std::string("/") + sceKernelGetFsSandboxRandomWord() + "/common/lib/";
+    int rc = 0;
+    int piglet = (int)sceKernelLoadStartModule((lib + "libScePigletv2VSH.sprx").c_str(), 0, nullptr, 0, nullptr, &rc);
+    int shaders =
+        (int)sceKernelLoadStartModule((lib + "libScePrecompiledShaders.sprx").c_str(), 0, nullptr, 0, nullptr, &rc);
+    log("Piglet 0x%08X, Shader 0x%08X", piglet, shaders);
+    if (piglet < 0) return false;
+    for (PkPrecompiledShader *e = scePrecompiledShaderEntries; e && e->ident; ++e) g_shaders[e->ident] = e;
+
+    OrbisPglConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.size = sizeof cfg;
+    cfg.flags = ORBIS_PGL_FLAGS_USE_COMPOSITE_EXT | ORBIS_PGL_FLAGS_USE_FLEXIBLE_MEMORY | 0x60;
+    cfg.processOrder = 1;
+    // Piglet reserviert das vorab als Direktspeicher - knapp halten, damit für
+    // Videodekoder und Bildcache genug bleibt.
+    cfg.systemSharedMemorySize = 128 * 1024 * 1024;
+    cfg.videoSharedMemorySize = 256 * 1024 * 1024;
+    cfg.maxMappedFlexibleMemory = 170 * 1024 * 1024;
+    cfg.drawCommandBufferSize = 1 * 1024 * 1024;
+    cfg.lcueResourceBufferSize = 1 * 1024 * 1024;
+    cfg.dbgPosCmd_0x40 = SCREEN_W;
+    cfg.dbgPosCmd_0x44 = SCREEN_H;
+    cfg.unk_0x5C = 2;
+    if (!scePigletSetConfigurationVSH(&cfg)) {
+        log("scePigletSetConfigurationVSH fehlgeschlagen");
+        return false;
+    }
+    g_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    EGLint major = 0, minor = 0;
+    if (g_display == EGL_NO_DISPLAY || !eglInitialize(g_display, &major, &minor)) {
+        log("EGL-Start fehlgeschlagen 0x%X", eglGetError());
+        return false;
+    }
+    eglBindAPI(EGL_OPENGL_ES_API);
+    eglSwapInterval(g_display, 0);  // mit VSync blockiert eglSwapBuffers auf Piglet
+    const EGLint attribs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                              EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE};
+    EGLConfig config;
+    EGLint n = 0;
+    if (!eglChooseConfig(g_display, attribs, &config, 1, &n) || n < 1) {
+        log("keine EGL-Konfiguration");
+        return false;
+    }
+    static OrbisPglWindow window = {0, (khronos_uint32_t)SCREEN_W, (khronos_uint32_t)SCREEN_H};
+    const EGLint wattr[] = {EGL_RENDER_BUFFER, EGL_BACK_BUFFER, EGL_NONE};
+    g_surface = eglCreateWindowSurface(g_display, config, &window, wattr);
+    const EGLint cattr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    g_context = eglCreateContext(g_display, config, EGL_NO_CONTEXT, cattr);
+    if (g_surface == EGL_NO_SURFACE || g_context == EGL_NO_CONTEXT ||
+        !eglMakeCurrent(g_display, g_surface, g_surface, g_context)) {
+        log("EGL-Fläche/Kontext fehlgeschlagen 0x%X", eglGetError());
+        return false;
+    }
+    log("GL_VERSION=%s", (const char *)glGetString(GL_VERSION));
+    return true;
+}
+
+// Mit Piglet-Rechten stürzt sceUserServiceInitialize ab, wenn UserService und
+// Pad nicht vorher geladen sind.
+void init_pad() {
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_PAD);
+    OrbisUserServiceInitializeParams param;
+    memset(&param, 0, sizeof param);
+    param.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
+    sceUserServiceInitialize(&param);
+    g_user = ORBIS_USER_SERVICE_USER_ID_SYSTEM;
+    sceUserServiceGetInitialUser(&g_user);
+    scePadInit();
+    g_pad = scePadOpen(g_user, 0, 0, nullptr);
+    if (g_pad < 0) log("scePadOpen fehlgeschlagen 0x%08X", g_pad);
+}
+
+void to_utf16(const std::string &s, std::u16string &out) {
+    out.clear();
+    const char *p = s.data(), *e = p + s.size();
+    while (p < e) {
+        unsigned char c = (unsigned char)*p++;
+        uint32_t cp = c;
+        if (c >= 0xF0 && e - p >= 3) { cp = ((c & 7) << 18) | ((p[0] & 63) << 12) | ((p[1] & 63) << 6) | (p[2] & 63); p += 3; }
+        else if (c >= 0xE0 && e - p >= 2) { cp = ((c & 15) << 12) | ((p[0] & 63) << 6) | (p[1] & 63); p += 2; }
+        else if (c >= 0xC0 && e - p >= 1) { cp = ((c & 31) << 6) | (p[0] & 63); p += 1; }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out += (char16_t)(0xD800 + (cp >> 10));
+            out += (char16_t)(0xDC00 + (cp & 0x3FF));
+        } else out += (char16_t)cp;
+    }
+}
+
+std::string from_utf16(const char16_t *s) {
+    std::string o;
+    for (; *s; s++) {
+        uint32_t cp = *s;
+        if (cp >= 0xD800 && cp < 0xDC00 && s[1] >= 0xDC00 && s[1] < 0xE000) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (s[1] - 0xDC00);
+            s++;
+        }
+        if (cp < 0x80) o += (char)cp;
+        else if (cp < 0x800) { o += (char)(0xC0 | (cp >> 6)); o += (char)(0x80 | (cp & 63)); }
+        else if (cp < 0x10000) { o += (char)(0xE0 | (cp >> 12)); o += (char)(0x80 | ((cp >> 6) & 63)); o += (char)(0x80 | (cp & 63)); }
+        else { o += (char)(0xF0 | (cp >> 18)); o += (char)(0x80 | ((cp >> 12) & 63)); o += (char)(0x80 | ((cp >> 6) & 63)); o += (char)(0x80 | (cp & 63)); }
+    }
+    return o;
+}
+
+}  // namespace
+
+bool init(const AppInfo &info) {
+    g_name = info.name;
+    g_data = info.data_dir;
+    if (g_data.back() != '/') g_data += '/';
+    make_dirs(g_data);
+    g_log = fopen((g_data + "log.txt").c_str(), "w");
+    log("%s startet", info.name);
+    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
+    init_pad();  // Reihenfolge wie im OpenOrbis-Beispiel: erst Eingabe, dann GPU
+    if (!init_gpu()) return false;
+    g_last = now();
+    return true;
+}
+
+void shutdown() {
+    if (g_log) fclose(g_log);
+    g_log = nullptr;
+}
+
+uint32_t poll() {
+    if (g_pad < 0) return 0;
+    OrbisPadData d;
+    memset(&d, 0, sizeof d);
+    if (scePadReadState(g_pad, &d) != 0 || !d.connected) return 0;
+    uint32_t b = d.buttons, held = 0;
+    if (b & ORBIS_PAD_BUTTON_UP) held |= BTN_UP;
+    if (b & ORBIS_PAD_BUTTON_DOWN) held |= BTN_DOWN;
+    if (b & ORBIS_PAD_BUTTON_LEFT) held |= BTN_LEFT;
+    if (b & ORBIS_PAD_BUTTON_RIGHT) held |= BTN_RIGHT;
+    if (b & ORBIS_PAD_BUTTON_CROSS) held |= BTN_CROSS;
+    if (b & ORBIS_PAD_BUTTON_CIRCLE) held |= BTN_CIRCLE;
+    if (b & ORBIS_PAD_BUTTON_TRIANGLE) held |= BTN_TRIANGLE;
+    if (b & ORBIS_PAD_BUTTON_SQUARE) held |= BTN_SQUARE;
+    if (b & ORBIS_PAD_BUTTON_L1) held |= BTN_L1;
+    if (b & ORBIS_PAD_BUTTON_R1) held |= BTN_R1;
+    if (b & ORBIS_PAD_BUTTON_L2) held |= BTN_L2;
+    if (b & ORBIS_PAD_BUTTON_R2) held |= BTN_R2;
+    if (b & ORBIS_PAD_BUTTON_OPTIONS) held |= BTN_OPTIONS;
+    // Linker Stick wie Steuerkreuz
+    int sx = (int)d.leftStick.x - 128, sy = (int)d.leftStick.y - 128;
+    if (sx < -64) held |= BTN_LEFT;
+    if (sx > 64) held |= BTN_RIGHT;
+    if (sy < -64) held |= BTN_UP;
+    if (sy > 64) held |= BTN_DOWN;
+    return held;
+}
+
+bool should_quit() { return false; }
+
+void present() {
+    eglSwapBuffers(g_display, g_surface);
+    double el = now() - g_last;
+    if (el < 1.0 / 60) sceKernelUsleep((uint32_t)((1.0 / 60 - el) * 1e6));
+    g_last = now();
+}
+
+double now() { return sceKernelGetProcessTime() / 1e6; }
+
+int64_t unix_time() {
+    OrbisKernelTimeval tv;
+    if (sceKernelGettimeofday(&tv) != 0) return 0;
+    return (int64_t)tv.tv_sec;
+}
+
+void log(const char *fmt, ...) {
+    static char buf[2048];
+    pthread_mutex_lock(&g_log_mutex);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    printf("[%s] %s\n", g_name.c_str(), buf);
+    if (g_log) {
+        fprintf(g_log, "%s\n", buf);
+        fflush(g_log);
+    }
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+unsigned load_program(const char *vertex, const char *fragment) {
+    GLuint vs = load_binary(GL_VERTEX_SHADER, vertex);
+    GLuint fs = load_binary(GL_FRAGMENT_SHADER, fragment);
+    if (!vs || !fs) return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        log("Programm %s + %s nicht linkbar", vertex, fragment);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+void framebuffer_size(int &w, int &h) {
+    w = SCREEN_W;
+    h = SCREEN_H;
+}
+
+std::string asset_path(const std::string &rel) { return "/app0/assets/" + rel; }
+std::string data_path(const std::string &rel) { return g_data + rel; }
+
+bool read_file(const std::string &path, std::string &out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    std::string buf(65536, '\0');
+    size_t n;
+    while ((n = fread(&buf[0], 1, buf.size(), f)) > 0) out.append(buf.data(), n);
+    fclose(f);
+    return true;
+}
+
+bool write_file(const std::string &path, const std::string &data) {
+    std::string tmp = path + ".tmp";
+    FILE *f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) return false;
+    ::remove(path.c_str());  // rename überschreibt auf der PS4 nicht in jedem Fall
+    return rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+bool file_exists(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0;
+}
+
+bool make_dirs(const std::string &path) {
+    std::string cur;
+    for (size_t i = 0; i < path.size(); i++) {
+        cur += path[i];
+        if (path[i] == '/' && cur.size() > 1) sceKernelMkdir(cur.c_str(), 0777);
+    }
+    sceKernelMkdir(path.c_str(), 0777);
+    return file_exists(path);
+}
+
+int keyboard(const std::string &title, std::string &text, KeyboardKind kind, bool password, int max_len,
+             void (*redraw)(void *), void *ctx) {
+    static bool loaded = false;
+    if (!loaded) {
+        sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG);
+        sceCommonDialogInitialize();
+        loaded = true;
+    }
+    if (max_len < 1) max_len = 1;
+    if (max_len > 2048) max_len = 2048;
+    std::u16string wtitle, winit;
+    to_utf16(title, wtitle);
+    to_utf16(text, winit);
+    std::u16string buf(max_len + 1, u'\0');
+    for (size_t i = 0; i < winit.size() && (int)i < max_len; i++) buf[i] = winit[i];
+
+    OrbisImeDialogSetting p;
+    memset(&p, 0, sizeof p);
+    p.userId = (uint32_t)g_user;
+    p.type = kind == KB_NUMBER ? ORBIS_TYPE_NUMBER : kind == KB_URL ? ORBIS_TYPE_TYPE_URL
+             : kind == KB_MAIL ? ORBIS_TYPE_MAIL : ORBIS_TYPE_DEFAULT;
+    p.option = password ? 0x4 : 0;  // SCE_IME_OPTION_PASSWORD
+    p.maxTextLength = (uint32_t)max_len;
+    p.inputTextBuffer = (wchar_t *)&buf[0];
+    p.posx = SCREEN_W / 2.0f;
+    p.posy = SCREEN_H / 2.0f;
+    p.horizontalAlignment = ORBIS_H_CENTER;
+    p.verticalAlignment = ORBIS_V_CENTER;
+    p.title = (const wchar_t *)wtitle.c_str();
+    int rc = sceImeDialogInit(&p, nullptr);
+    if (rc < 0) {
+        log("sceImeDialogInit 0x%08X", rc);
+        return -1;
+    }
+    while (sceImeDialogGetStatus() == ORBIS_DIALOG_STATUS_RUNNING) {
+        if (redraw) redraw(ctx);
+        else sceKernelUsleep(16000);
+    }
+    OrbisDialogResult res;
+    memset(&res, 0, sizeof res);
+    sceImeDialogGetResult(&res);
+    sceImeDialogTerm();
+    if (res.endstatus != ORBIS_DIALOG_OK) return 0;
+    text = from_utf16(buf.c_str());
+    return 1;
+}
+
+void notify(const std::string &text) {
+    OrbisNotificationRequest req;
+    memset(&req, 0, sizeof req);
+    req.type = NotificationRequest;
+    req.useIconImageUri = 1;
+    req.targetId = -1;
+    strncpy(req.message, text.c_str(), sizeof req.message - 1);
+    strncpy(req.iconUri, "cxml://psnotification/tex_icon_system", sizeof req.iconUri - 1);
+    sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
+}
+
+}  // namespace pk

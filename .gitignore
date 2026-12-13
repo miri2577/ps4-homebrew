@@ -1,0 +1,9 @@
+ref/
+**/build/
+**/build_host/
+dist/
+*.o
+*.elf
+*.oelf
+*.pkg
+pinlock/plugin/build/
