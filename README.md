@@ -90,3 +90,9 @@ HIFLIX_TMDB_BASE=http://127.0.0.1:8766/3 HIFLIX_IMG_BASE=http://127.0.0.1:8766/t
 ```
 
 Tasten am PC: Pfeile, Enter = ✕, Escape/Rücktaste = ◯, T = △, S = □, Q/E = L1/R1, 1/3 = L2/R2, O = OPTIONS.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE). Fremdkomponenten (stb, SQLite, Schrift Inter, FFmpeg) behalten
+ihre eigenen Lizenzen, aufgeführt am Ende von LICENSE. Die Anbindung an libSceVideodec2 folgt
+dem jaja-video-player (MIT) und den nachgebauten Strukturen von shadPS4.
