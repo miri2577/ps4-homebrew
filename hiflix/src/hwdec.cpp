@@ -12,13 +12,14 @@ extern "C" {
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <deque>
 #include <vector>
 
 namespace hwdec {
 
 namespace {
 
-// Hardware-Dekoder geben Bilder in Anzeigereihenfolge aus, aber ohne unsere
+// (PC-Ersatz) FFmpeg gibt Bilder in Anzeigereihenfolge aus, aber ohne unsere
 // Zeitstempel. Jedes ausgegebene Bild bekommt deshalb den kleinsten noch
 // offenen Eingabe-Zeitstempel (bei B-Bildern ist die Eingabe nicht sortiert).
 class PtsQueue {
@@ -261,7 +262,8 @@ struct DirectMem {
     }
 };
 
-constexpr int POOL = 4;                       // Ausgabepuffer (wir rechnen sofort um)
+constexpr int POOL = 8;                       // Ausgabepuffer: Sortierfenster + Reserve
+constexpr int REORDER = 4;                    // Bilder, die wir zum Sortieren zurückhalten
 constexpr size_t AU_MAX = 8u * 1024 * 1024;  // größte Zugriffseinheit
 
 class Ps4Decoder : public Decoder {
@@ -332,7 +334,7 @@ public:
     bool decode(const uint8_t *au, size_t n, int64_t pts, const Output &out) override {
         if (!dec_ || n == 0 || n > AU_MAX) return false;
         memcpy(au_, au, n);
-        pts_.push(pts);
+        fifo_.push_back(pts);
         VdIn in{};
         in.this_size = sizeof in;
         in.au_data = au_;
@@ -343,10 +345,12 @@ public:
         o.this_size = sizeof o;
         int r = lib().decode(dec_, &in, &fb, &o);
         if (r != 0) {
+            if (!fifo_.empty()) fifo_.pop_back();
             if (errors_++ < 10) pk::log("hwdec: Decode -> 0x%x (%zu Bytes)", r, n);
             return false;
         }
         emit(o, pts, out);
+        while ((int)held_.size() > REORDER) release_one(out);
         return true;
     }
 
@@ -359,13 +363,16 @@ public:
             if (lib().flush(dec_, &fb, &o) != 0 || !o.is_valid) break;
             emit(o, last_pts_, out);
         }
+        while (!held_.empty()) release_one(out);
     }
 
     // Nach dem Spulen einen frischen Dekoder auf demselben Speicher anlegen
     void reset() override {
         if (dec_) lib().destroy(dec_);
         dec_ = nullptr;
-        pts_.clear();
+        fifo_.clear();
+        held_.clear();
+        last_out_ = INT64_MIN;
         make_decoder();
     }
 
@@ -445,7 +452,13 @@ private:
 
     void emit(const VdOut &o, int64_t fallback, const Output &out) {
         if (!o.is_valid || !o.frame_buffer) return;
-        int64_t pts = pts_.pop(fallback);
+        // Die Hardware gibt in Dekodierreihenfolge aus: der Zeitstempel gehört
+        // zur ältesten Eingabe. Sortiert wird danach im Fenster held_.
+        int64_t pts = fallback;
+        if (!fifo_.empty()) {
+            pts = fifo_.front();
+            fifo_.pop_front();
+        }
         last_pts_ = pts;
         if (o.is_error_frame) return;
         if (!first_logged_) {
@@ -462,6 +475,21 @@ private:
         p.h = std::min(h_, fh);
         p.bits = bits_;
         p.pts = pts;
+        held_.push_back(p);
+    }
+
+    // Das Bild mit dem kleinsten Zeitstempel ausgeben; zu spät gekommene verwerfen.
+    void release_one(const Output &out) {
+        size_t mi = 0;
+        for (size_t i = 1; i < held_.size(); i++)
+            if (held_[i].pts < held_[mi].pts) mi = i;
+        Picture p = held_[mi];
+        held_.erase(held_.begin() + (long)mi);
+        if (last_out_ != INT64_MIN && p.pts < last_out_) {
+            if (late_++ < 10) pk::log("hwdec: Bild außer der Reihe verworfen");
+            return;
+        }
+        last_out_ = p.pts;
         out(p);
     }
 
@@ -477,7 +505,10 @@ private:
     uint64_t index_ = 0;
     int errors_ = 0;
     int64_t last_pts_ = 0;
-    PtsQueue pts_;
+    std::deque<int64_t> fifo_;
+    std::vector<Picture> held_;
+    int64_t last_out_ = INT64_MIN;
+    int late_ = 0;
     bool logged_ = false, first_logged_ = false;
 };
 
