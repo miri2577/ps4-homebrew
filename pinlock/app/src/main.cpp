@@ -10,6 +10,7 @@
 #include "../../../ps4kit/src/input.h"
 #include "../../../ps4kit/src/jobs.h"
 #include "../../../ps4kit/src/pk.h"
+#include "../../../ps4kit/src/pinpad.h"
 #include "../../../ps4kit/src/system.h"
 #include "../../../ps4kit/src/theme.h"
 #include "games.h"
@@ -45,6 +46,7 @@ struct Dialog {
 };
 
 struct App {
+    bool modal = false;  // Ziffernblock offen: eigene Tastenhinweise ausblenden
     pl_config cfg;
     std::string cfg_path, state_path;
     Library lib;
@@ -285,8 +287,7 @@ void draw_settings(App &a) {
                    x, pk::SCREEN_H - 190, theme::TEXT_DIM);
 }
 
-void draw(App &a) {
-    gfx::begin(theme::BG_BOTTOM);
+void draw_scene(App &a) {
     theme::background(a.t);
     theme::header("PinLock", "Jugendschutz");
     if (a.unlocked) {
@@ -300,7 +301,7 @@ void draw(App &a) {
         if (a.tab == TAB_GAMES) h = {{"x", "Sperren / Entsperren"}, {"o", "Beenden"}};
         else if (a.tab == TAB_FOLDERS) h = {{"x", "Ordner sperren / entsperren"}, {"o", "Beenden"}};
         else h = {{"x", "Auswählen"}, {"o", "Beenden"}};
-        theme::hints(h);
+        if (!a.modal) theme::hints(h);
     }
     if (a.t < a.toast_until) {
         auto &f = theme::fonts();
@@ -309,6 +310,11 @@ void draw(App &a) {
         font::draw(f.regular, 30, a.toast, pk::SCREEN_W / 2, pk::SCREEN_H - 273, theme::TEXT, font::CENTER);
     }
     if (a.dialog.open) theme::dialog(a.dialog.title, a.dialog.text, a.dialog.buttons, a.dialog.focus, a.t);
+}
+
+void draw(App &a) {
+    gfx::begin(theme::BG_BOTTOM);
+    draw_scene(a);
     gfx::end();
 }
 
@@ -325,7 +331,14 @@ void redraw_frame(void *) {
 // Fragt eine PIN ab. "" = abgebrochen.
 std::string ask_pin(const std::string &title) {
     std::string pin;
-    int r = pk::keyboard(title, pin, pk::KB_NUMBER, true, 8, redraw_frame, nullptr);
+    g_app->modal = true;
+    int r = pinpad::run(title, pin, 8, [](void *) {
+        App &a = *g_app;
+        a.t = pk::now();
+        jobs::run_main();
+        draw_scene(a);
+    }, nullptr);
+    g_app->modal = false;
     g_app->input.swallow();
     if (r != 1) return "";
     return pin;
