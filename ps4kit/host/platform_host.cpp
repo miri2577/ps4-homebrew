@@ -10,6 +10,7 @@
 //   PK_HIDDEN=1           Fenster nicht zeigen (SDL_VIDEODRIVER=offscreen geht auch)
 //   PK_SIZE=1280x720      Fenstergröße
 #include "../src/gl.h"
+#include "../src/osk.h"
 #include "../src/pk.h"
 
 #include <SDL2/SDL.h>
@@ -405,6 +406,7 @@ int keyboard(const std::string &title, std::string &text, KeyboardKind kind, boo
         log("Tastatur '%s' -> (Skript)", title.c_str());
         return 1;
     }
+    if (getenv("PK_OSK")) return osk::run(title, text, password, max_len);  // Tastatur wie auf der PS4
     // Einfacher Dialog: Eingabe in der Fensterzeile, Enter = OK, Esc = Abbruch.
     std::string buf = text;
     SDL_StartTextInput();

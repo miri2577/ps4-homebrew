@@ -6,6 +6,7 @@
 // gehen über sceVideoOut raus (wie bei OrbisMozi). Ablauf und Speicherwerte nach den OpenOrbis-Beispielen und
 // erprobten Homebrew-Projekten (Stremio PS4 / Jellyfin PS4, FW 11.02).
 #include "../src/gl.h"
+#include "../src/osk.h"
 #include "../src/pk.h"
 
 #include <orbis/AudioOut.h>
@@ -457,6 +458,16 @@ bool make_dirs(const std::string &path) {
 
 int keyboard(const std::string &title, std::string &text, KeyboardKind kind, bool password, int max_len,
              void (*redraw)(void *), void *ctx) {
+    // Der System-Dialog bricht auf der Slim (FW 14.00, GoldHEN) beim ersten Zeichen ab
+    // (KbdTest: alle Varianten). Deshalb die eigene Tastatur; Datei "system-keyboard"
+    // im Datenordner holt den System-Dialog zum Testen zurück.
+    if (!file_exists(g_data + "system-keyboard")) {
+        (void)kind;
+        (void)redraw;
+        (void)ctx;
+        if (max_len < 1) max_len = 1;
+        return osk::run(title, text, password, max_len);
+    }
     static bool loaded = false;
     if (!loaded) {
         // Ohne automatisches Nachladen (Piglet-Rechte) stürzt sceCommonDialogInitialize sonst ab

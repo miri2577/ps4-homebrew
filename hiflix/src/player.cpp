@@ -921,7 +921,9 @@ void Player::close() {
     if (!d_) return;
     d_->shutdown();
     d_.reset();
-    gfx::texture_free(tex_);
+    gfx::texture_free(tex_[0]);
+    gfx::texture_free(tex_[1]);
+    cur_ = 0;
 }
 
 void Player::update() {
@@ -950,6 +952,13 @@ void Player::update() {
     // Messwerte fürs Protokoll (alle 5 s): Abstand der Aufrufe und Hochladezeit
     static double m_last = 0, m_log = 0, m_gap_max = 0, m_up_sum = 0, m_up_max = 0;
     static int m_calls = 0, m_ups = 0;
+    // Hochlade-Verfahren: die ersten 20 s je 5 s eines ausprobieren, dann das schnellste behalten.
+    struct Method { const char *name; int mode; bool pingpong; };
+    static const Method METHODS[] = {{"SubImage", 0, false}, {"TexImage neu", 1, false},
+                                     {"SubImage 2 Texturen", 0, true}, {"TexImage 2 Texturen", 1, true}};
+    const int NM = 4;
+    static int method = 0, probing = 0;  // probing: Index im Probelauf, NM = fertig
+    static double best_ms[4];
     {
         double t0 = pk::now();
         if (m_last > 0) m_gap_max = std::max(m_gap_max, t0 - m_last);
@@ -957,9 +966,22 @@ void Player::update() {
         m_calls++;
         if (m_log == 0) m_log = t0;
         if (t0 - m_log >= 5) {
-            pk::log("Messung: %s | %d Durchläufe/5s, längste Pause %.0f ms, Hochladen %.1f ms (max %.1f) bei %d Bildern",
-                    stats().c_str(), m_calls, m_gap_max * 1000, m_ups ? m_up_sum / m_ups * 1000 : 0, m_up_max * 1000,
-                    m_ups);
+            double avg = m_ups ? m_up_sum / m_ups * 1000 : 0;
+            pk::log("Messung [%s]: %s | %d Durchläufe/5s, längste Pause %.0f ms, Hochladen %.1f ms (max %.1f) bei %d Bildern",
+                    METHODS[method].name, stats().c_str(), m_calls, m_gap_max * 1000, avg, m_up_max * 1000, m_ups);
+            if (probing < NM && m_ups > 0) {
+                best_ms[probing] = avg;
+                probing++;
+                if (probing < NM) {
+                    method = probing;
+                } else {
+                    method = 0;
+                    for (int i = 1; i < NM; i++)
+                        if (best_ms[i] < best_ms[method]) method = i;
+                    pk::log("Hochladen: nehme %s (%.1f ms)", METHODS[method].name, best_ms[method]);
+                }
+                gfx::set_upload_mode(METHODS[method].mode);
+            }
             m_log = t0;
             m_calls = m_ups = 0;
             m_gap_max = m_up_sum = m_up_max = 0;
@@ -967,7 +989,9 @@ void Player::update() {
     }
     if (show) {
         double u0 = pk::now();
-        gfx::texture_update(tex_, show->w, show->h, show->rgba.data());
+        int target = METHODS[method].pingpong ? 1 - cur_ : cur_;
+        gfx::texture_update(tex_[target], show->w, show->h, show->rgba.data());
+        cur_ = target;
         double u = pk::now() - u0;
         m_up_sum += u;
         m_up_max = std::max(m_up_max, u);

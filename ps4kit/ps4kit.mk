@@ -10,7 +10,7 @@
 #   make ps4    -> build/eboot.bin          (für das Paket)
 
 PK_SRCS      := $(PK)/src/gfx.cpp $(PK)/src/gfx_soft.cpp $(PK)/src/font.cpp $(PK)/src/image.cpp $(PK)/src/json.cpp \
-                $(PK)/src/http_common.cpp $(PK)/src/theme.cpp $(PK)/src/jobs.cpp
+                $(PK)/src/http_common.cpp $(PK)/src/theme.cpp $(PK)/src/jobs.cpp $(PK)/src/osk.cpp
 PK_HOST_SRCS := $(PK)/host/platform_host.cpp $(PK)/host/http_host.cpp $(PK)/host/system_host.cpp
 PK_PS4_SRCS  := $(PK)/ps4/platform_ps4.cpp $(PK)/ps4/http_ps4.cpp $(PK)/ps4/system_ps4.cpp
 

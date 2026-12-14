@@ -30,6 +30,9 @@ struct Texture {
 Texture texture_create(int w, int h, const uint8_t *rgba, bool smooth = true);
 void texture_update(Texture &t, int w, int h, const uint8_t *rgba);
 void texture_free(Texture &t);
+// Hochlade-Verfahren für texture_update (Piglet lädt große Texturen langsam):
+// 0 = glTexSubImage2D, 1 = glTexImage2D jedes Mal neu, 2 = SubImage als BGRA (Daten sind dann BGRA)
+void set_upload_mode(int mode);
 
 // Ein Eckpunkt in Bildschirmkoordinaten. w > 1 = weiter weg (Perspektive).
 struct Point {

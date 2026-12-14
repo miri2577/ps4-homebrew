@@ -28,7 +28,7 @@ public:
     void close();
 
     void update();  // Hauptthread: nächstes Bild hochladen
-    const gfx::Texture &texture() const { return tex_; }
+    const gfx::Texture &texture() const { return tex_[cur_]; }
     float aspect() const;  // Anzeige-Seitenverhältnis
 
     State state() const;
@@ -57,6 +57,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> d_;
-    gfx::Texture tex_;
+    gfx::Texture tex_[2];  // abwechselnd beschreiben, wenn das schneller ist
+    int cur_ = 0;
     std::atomic<bool> paused_{false};
 };

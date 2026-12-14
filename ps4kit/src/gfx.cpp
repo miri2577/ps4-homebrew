@@ -37,6 +37,7 @@ std::vector<Clip> g_clips;
 std::vector<float> g_opacity{1.0f};
 std::map<uint32_t, Texture> g_ramps_v, g_ramps_h;
 bool g_soft = false;  // Software-Zeichenweg (kein Piglet)
+int g_upload_mode = 0;
 
 bool load(Program &p, const char *frag) {
     p.id = pk::load_program("swordfish/vpBasic.vert", frag);
@@ -207,7 +208,9 @@ void texture_update(Texture &t, int w, int h, const uint8_t *rgba) {
     flush();  // Textur könnte im aktuellen Stapel stecken
     glBindTexture(GL_TEXTURE_2D, t.id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (w == t.w && h == t.h) {
+    if (w == t.w && h == t.h && g_upload_mode == 2) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, 0x80E1 /* GL_BGRA_EXT */, GL_UNSIGNED_BYTE, rgba);
+    } else if (w == t.w && h == t.h && g_upload_mode == 0) {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     } else {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
@@ -215,6 +218,8 @@ void texture_update(Texture &t, int w, int h, const uint8_t *rgba) {
         t.h = h;
     }
 }
+
+void set_upload_mode(int mode) { g_upload_mode = mode; }
 
 void texture_free(Texture &t) {
     if (g_soft) {
