@@ -29,14 +29,15 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
 #define STBI_ONLY_PNG
+#define STBI_NO_THREAD_LOCALS  // TLS in nachgeladenen PRX bringt die Spiele zum Absturz
 #define STBI_NO_STDIO
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
 #include "stb_image.h"
 
 // Schrift ins Plugin eingebettet (Inter SemiBold, OFL)
-__asm__(".section .rodata\n.balign 16\n.global pl_font_data\npl_font_data:\n.incbin \"" PL_FONT
-        "\"\n.global pl_font_end\npl_font_end:\n.previous\n");
+__asm__(".section .rodata\n.balign 16\n.global pl_font_data\n.hidden pl_font_data\npl_font_data:\n.incbin \"" PL_FONT
+        "\"\n.global pl_font_end\n.hidden pl_font_end\npl_font_end:\n.previous\n");
 extern const unsigned char pl_font_data[], pl_font_end[];
 
 #define W 1920

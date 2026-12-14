@@ -12,7 +12,7 @@ APP_CFLAGS := -I../pinlock/common -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTEN
 TITLE       := HiStart
 TITLE_ID    := HSTR00001
 CONTENT_ID  := IV0000-HSTR00001_00-HISTARTPS4000000
-PKG_VERSION := 01.00
+PKG_VERSION := 01.01
 PKG_ASSETS  := $(PK)/assets/Inter-Regular.ttf $(PK)/assets/Inter-SemiBold.ttf $(PK)/assets/Inter-Bold.ttf \
                $(PK)/assets/Inter-LICENSE.txt
 

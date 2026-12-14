@@ -123,37 +123,30 @@ Library load_library(const std::string &tmp_dir) {
     std::map<std::string, Game> games;
     std::map<std::string, Folder> folders;
 
-    std::string copy = tmp_dir + "app.db.copy";
-    if (copy_file(pk::sys_path(APP_DB), copy)) {
-        // Auf der PS4 scheitert das normale Öffnen (Sperren/Dateisystem der
-        // Sandbox). Deshalb nacheinander: unveränderlich, ohne Sperren, normal.
-        struct Try { std::string name; int flags; const char *vfs; };
-        const Try tries[] = {
-            {"file:" + copy + "?immutable=1", SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr},
-            {copy, SQLITE_OPEN_READONLY, "unix-none"},
-            {copy, SQLITE_OPEN_READONLY, nullptr},
-        };
+    // Datei selbst lesen und im Speicher öffnen: das Öffnen über das
+    // Dateisystem scheitert auf der PS4 (SQLITE_CANTOPEN), auch bei einer Kopie.
+    (void)tmp_dir;
+    std::string bytes;
+    if (pk::read_file(pk::sys_path(APP_DB), bytes) && !bytes.empty()) {
         sqlite3 *db = nullptr;
-        bool opened = false;
-        for (const Try &t : tries) {
-            int rc = sqlite3_open_v2(t.name.c_str(), &db, t.flags, t.vfs);
-            if (rc == SQLITE_OK) rc = sqlite3_exec(db, "SELECT count(*) FROM sqlite_master", nullptr, nullptr, nullptr);
-            if (rc == SQLITE_OK) {
-                opened = true;
-                pk::log("app.db geöffnet (%s%s)", t.vfs ? t.vfs : "Standard", t.flags & SQLITE_OPEN_URI ? ", immutable" : "");
-                break;
-            }
-            pk::log("app.db: öffnen fehlgeschlagen (%s): %d %s", t.vfs ? t.vfs : "Standard", rc,
-                    db ? sqlite3_errmsg(db) : "-");
-            sqlite3_close(db);
-            db = nullptr;
+        int rc = sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE, nullptr);
+        unsigned char *mem = rc == SQLITE_OK ? (unsigned char *)sqlite3_malloc64(bytes.size()) : nullptr;
+        if (mem) {
+            memcpy(mem, bytes.data(), bytes.size());
+            rc = sqlite3_deserialize(db, "main", mem, (sqlite3_int64)bytes.size(), (sqlite3_int64)bytes.size(),
+                                     SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_READONLY);
+        } else if (rc == SQLITE_OK) {
+            rc = SQLITE_NOMEM;
         }
-        if (opened) {
+        if (rc == SQLITE_OK) rc = sqlite3_exec(db, "SELECT count(*) FROM sqlite_master", nullptr, nullptr, nullptr);
+        if (rc == SQLITE_OK) {
+            pk::log("app.db im Speicher geöffnet (%zu KB)", bytes.size() / 1024);
             read_appdb(db, games, folders, lib.note);
             lib.source = "app.db";
+        } else {
+            pk::log("app.db: öffnen fehlgeschlagen: %d %s", rc, db ? sqlite3_errmsg(db) : "-");
         }
         sqlite3_close(db);
-        remove(copy.c_str());
     } else {
         pk::log("app.db nicht lesbar (%s)", pk::sys_path(APP_DB).c_str());
         lib.note = "Spieldatenbank nicht lesbar - Ordner sind nicht verfügbar.";
