@@ -962,12 +962,33 @@ void Player::close() {
     gfx::texture_free(tex_[0]);
     gfx::texture_free(tex_[1]);
     cur_ = 0;
+    smooth_wall_ = 0;
 }
 
 void Player::update() {
     if (!d_ || d_->state != PLAYING) return;
     Impl &d = *d_;
-    double now_clock = d.clock();
+    // Anzeige-Uhr: läuft mit der echten Zeit weiter und wird nur sanft an die
+    // Ton-Uhr angeglichen. Die Ton-Uhr springt in Blöcken (Ausgabe blockweise),
+    // direkt genutzt wären dann mehrere Bilder auf einmal fällig und würden verworfen.
+    double raw_clock = d.clock();
+    double wall = pk::now();
+    bool paused;
+    {
+        jobs::Lock l(d.m);
+        paused = d.paused_pos >= 0;
+    }
+    if (smooth_wall_ <= 0 || paused) {
+        smooth_clock_ = raw_clock;
+    } else {
+        smooth_clock_ += wall - smooth_wall_;
+        double diff = raw_clock - smooth_clock_;
+        if (std::fabs(diff) > 0.3) smooth_clock_ = raw_clock;  // Sprung (Spulen, Stocken)
+        else smooth_clock_ += diff * 0.03;
+        if (std::fabs(diff) > clock_jitter_) clock_jitter_ = std::fabs(diff);
+    }
+    smooth_wall_ = wall;
+    double now_clock = smooth_clock_;
     Frame *show = nullptr;
     {
         jobs::Lock l(d.m);
@@ -1005,8 +1026,10 @@ void Player::update() {
         if (m_log == 0) m_log = t0;
         if (t0 - m_log >= 5) {
             double avg = m_ups ? m_up_sum / m_ups * 1000 : 0;
-            pk::log("Messung [%s]: %s | %d Durchläufe/5s, längste Pause %.0f ms, Hochladen %.1f ms (max %.1f) bei %d Bildern",
-                    METHODS[method].name, stats().c_str(), m_calls, m_gap_max * 1000, avg, m_up_max * 1000, m_ups);
+            pk::log("Messung [%s]: %s | %d Durchläufe/5s, längste Pause %.0f ms, Hochladen %.1f ms (max %.1f) bei %d Bildern, Ton-Uhr weicht bis %.0f ms ab",
+                    METHODS[method].name, stats().c_str(), m_calls, m_gap_max * 1000, avg, m_up_max * 1000, m_ups,
+                    clock_jitter_ * 1000);
+            clock_jitter_ = 0;
             if (probing < NM && m_ups > 0) {
                 best_ms[probing] = avg;
                 probing++;

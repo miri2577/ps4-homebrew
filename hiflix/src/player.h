@@ -61,5 +61,6 @@ private:
     gfx::Texture tex_[2];  // abwechselnd beschreiben, wenn das schneller ist
     int cur_ = 0;
     float u1_ = 1.0f;
+    double smooth_clock_ = 0, smooth_wall_ = 0, clock_jitter_ = 0;
     std::atomic<bool> paused_{false};
 };
