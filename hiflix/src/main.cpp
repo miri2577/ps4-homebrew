@@ -711,7 +711,7 @@ void draw_player(App &a) {
             h = pk::SCREEN_H;
             w = h * asp;
         }
-        gfx::image(tex, (pk::SCREEN_W - w) / 2, (pk::SCREEN_H - h) / 2, w, h);
+        gfx::image(tex, (pk::SCREEN_W - w) / 2, (pk::SCREEN_H - h) / 2, w, h, 1.0f, 0, 0, a.player.texture_u1(), 1);
     }
     // Untertitel
     std::string sub = a.player.subtitle_text();

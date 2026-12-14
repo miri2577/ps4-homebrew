@@ -29,6 +29,7 @@ public:
 
     void update();  // Hauptthread: nächstes Bild hochladen
     const gfx::Texture &texture() const { return tex_[cur_]; }
+    float texture_u1() const { return u1_; }  // genutzter Anteil der (aufgefüllten) Texturbreite
     float aspect() const;  // Anzeige-Seitenverhältnis
 
     State state() const;
@@ -59,5 +60,6 @@ private:
     std::unique_ptr<Impl> d_;
     gfx::Texture tex_[2];  // abwechselnd beschreiben, wenn das schneller ist
     int cur_ = 0;
+    float u1_ = 1.0f;
     std::atomic<bool> paused_{false};
 };

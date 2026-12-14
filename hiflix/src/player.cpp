@@ -83,10 +83,15 @@ private:
 struct Frame {
     std::vector<uint8_t> rgba;
     int w = 0, h = 0;
+    int tw = 0;  // Zeilenbreite im Puffer: auf 32 Pixel aufgefüllt
     double pts = 0;
     int serial = 0;
     bool ready = false;
 };
+
+// Piglet lädt Texturen, deren Breite kein Vielfaches von 32 ist, extrem langsam
+// hoch (Slim: 1712 breit 40 ms je Bild). Jellyfin-PS4: 1436 -> 50 ms, 1440 -> 1,7 ms.
+inline int padded_width(int w) { return (w + 31) & ~31; }
 
 struct Cue {
     double start, end;
@@ -475,8 +480,9 @@ struct Player::Impl {
         const bool full = st->codecpar->color_range == AVCOL_RANGE_JPEG;
         return deliver_with(pic.w, pic.h, pts, cur_serial, st->codecpar->sample_aspect_ratio, [&](uint8_t *rgba) {
             yuv::Coef c = yuv::coef(bt709, full);
-            if (pic.bits > 8) yuv::convert_sp<uint16_t>(pic.y, pic.uv, pic.pitch, rgba, pic.w * 4, pic.w, pic.h, c);
-            else yuv::convert_sp<uint8_t>(pic.y, pic.uv, pic.pitch, rgba, pic.w * 4, pic.w, pic.h, c);
+            const int stride = padded_width(pic.w) * 4;
+            if (pic.bits > 8) yuv::convert_sp<uint16_t>(pic.y, pic.uv, pic.pitch, rgba, stride, pic.w, pic.h, c);
+            else yuv::convert_sp<uint8_t>(pic.y, pic.uv, pic.pitch, rgba, stride, pic.w, pic.h, c);
         });
     }
 
@@ -496,11 +502,12 @@ struct Player::Impl {
         }
         if (!slot || serial != cur_serial) return false;
         double t0 = pk::now();
-        slot->rgba.resize((size_t)w * h * 4);
+        slot->rgba.resize((size_t)padded_width(w) * h * 4);
         convert(slot->rgba.data());
         convert_ms = convert_ms * 0.9 + (pk::now() - t0) * 1000 * 0.1;
         jobs::Lock l(m);
         slot->w = w;
+        slot->tw = padded_width(w);
         slot->h = h;
         slot->pts = pts;
         slot->serial = cur_serial;
@@ -527,27 +534,28 @@ struct Player::Impl {
         }
         if (!slot || serial != cur_serial) return false;
         double t0 = pk::now();
-        const int w = f->width, h = f->height;
-        slot->rgba.resize((size_t)w * h * 4);
+        const int w = f->width, h = f->height, tw = padded_width(w);
+        slot->rgba.resize((size_t)tw * h * 4);
         bool bt709 = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && h >= 720);
         bool full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
         yuv::Coef c = yuv::coef(bt709, full);
         if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
             yuv::convert<uint8_t>(f->data[0], f->data[1], f->data[2], f->linesize[0], f->linesize[1], f->linesize[2],
-                                  slot->rgba.data(), w * 4, w, h, c);
+                                  slot->rgba.data(), tw * 4, w, h, c);
         } else if (f->format == AV_PIX_FMT_YUV420P10LE) {
             yuv::convert<uint16_t>(f->data[0], f->data[1], f->data[2], f->linesize[0], f->linesize[1], f->linesize[2],
-                                   slot->rgba.data(), w * 4, w, h, c);
+                                   slot->rgba.data(), tw * 4, w, h, c);
         } else {
             sws = sws_getCachedContext(sws, w, h, (AVPixelFormat)f->format, w, h, AV_PIX_FMT_RGBA, SWS_FAST_BILINEAR,
                                        nullptr, nullptr, nullptr);
             uint8_t *dst[4] = {slot->rgba.data(), nullptr, nullptr, nullptr};
-            int dst_ls[4] = {w * 4, 0, 0, 0};
+            int dst_ls[4] = {tw * 4, 0, 0, 0};
             if (sws) sws_scale(sws, f->data, f->linesize, 0, h, dst, dst_ls);
         }
         convert_ms = convert_ms * 0.9 + (pk::now() - t0) * 1000 * 0.1;
         jobs::Lock l(m);
         slot->w = w;
+        slot->tw = tw;
         slot->h = h;
         slot->pts = pts;
         slot->serial = cur_serial;
@@ -957,7 +965,7 @@ void Player::update() {
     static const Method METHODS[] = {{"SubImage", 0, false}, {"TexImage neu", 1, false},
                                      {"SubImage 2 Texturen", 0, true}, {"TexImage 2 Texturen", 1, true}};
     const int NM = 4;
-    static int method = 0, probing = 0;  // probing: Index im Probelauf, NM = fertig
+    static int method = 0, probing = NM;  // Probelauf aus: seit dem Auffüllen auf 32 Pixel unnötig
     static double best_ms[4];
     {
         double t0 = pk::now();
@@ -990,8 +998,9 @@ void Player::update() {
     if (show) {
         double u0 = pk::now();
         int target = METHODS[method].pingpong ? 1 - cur_ : cur_;
-        gfx::texture_update(tex_[target], show->w, show->h, show->rgba.data());
+        gfx::texture_update(tex_[target], show->tw, show->h, show->rgba.data());
         cur_ = target;
+        u1_ = show->tw > 0 ? (float)show->w / show->tw : 1.0f;
         double u = pk::now() - u0;
         m_up_sum += u;
         m_up_max = std::max(m_up_max, u);
