@@ -947,8 +947,31 @@ void Player::update() {
         }
         if (show) d.shown_serial = show->serial;
     }
+    // Messwerte fürs Protokoll (alle 5 s): Abstand der Aufrufe und Hochladezeit
+    static double m_last = 0, m_log = 0, m_gap_max = 0, m_up_sum = 0, m_up_max = 0;
+    static int m_calls = 0, m_ups = 0;
+    {
+        double t0 = pk::now();
+        if (m_last > 0) m_gap_max = std::max(m_gap_max, t0 - m_last);
+        m_last = t0;
+        m_calls++;
+        if (m_log == 0) m_log = t0;
+        if (t0 - m_log >= 5) {
+            pk::log("Messung: %s | %d Durchläufe/5s, längste Pause %.0f ms, Hochladen %.1f ms (max %.1f) bei %d Bildern",
+                    stats().c_str(), m_calls, m_gap_max * 1000, m_ups ? m_up_sum / m_ups * 1000 : 0, m_up_max * 1000,
+                    m_ups);
+            m_log = t0;
+            m_calls = m_ups = 0;
+            m_gap_max = m_up_sum = m_up_max = 0;
+        }
+    }
     if (show) {
+        double u0 = pk::now();
         gfx::texture_update(tex_, show->w, show->h, show->rgba.data());
+        double u = pk::now() - u0;
+        m_up_sum += u;
+        m_up_max = std::max(m_up_max, u);
+        m_ups++;
         d.last_shown = show->pts;
         d.shown++;
         jobs::Lock l(d.m);

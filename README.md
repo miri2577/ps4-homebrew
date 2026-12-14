@@ -6,11 +6,30 @@ Tastatur, Ton), mit einer PC-Version für Tests.
 
 | App | Paket | Zweck |
 | --- | --- | --- |
-| PinLock | `pinlock/dist/IV0000-PINL00001_00-PINLOCKPS4000000.pkg` | Spiele und Ordner mit PIN sperren |
-| HiFlix | `dist/IV0000-HFLX00001_00-HIFLIXPS40000000.pkg` | Filme und Serien aus HiDrive |
+| PinLock | `pinlock/dist/PinLock-<Version>.pkg` | Spiele und Ordner mit PIN sperren |
+| HiFlix | `dist/HiFlix-<Version>.pkg` | Filme und Serien aus HiDrive |
+| KbdTest | `dist/KbdTest-<Version>.pkg`, `dist/KbdTestN-<Version>.pkg` | Diagnose der Bildschirmtastatur |
 
-Installieren: PKG auf USB-Stick (exFAT/FAT32) kopieren, GoldHEN laden,
-*Einstellungen → Debug-Einstellungen → Game → Package Installer*.
+Die Version (`PKG_VERSION` im Makefile der App) steht im Dateinamen, im Protokoll und bei HiFlix
+unten in den Einstellungen; bei jeder Lieferung hochzählen.
+
+Installieren: PKG per GoldHEN-FTP (Port 2121) nach `/data/pkg/` oder auf einen USB-Stick
+(exFAT/FAT32), dann *Einstellungen → Debug-Einstellungen → Game → Package Installer*.
+Jede App schreibt ein Protokoll nach `/data/<app>/log.txt`.
+
+## Erkenntnisse von der echten Konsole (Slim, FW 14.00)
+
+- Piglet (OpenGL ES) braucht `CATEGORY gde` + `FORMAT obs` in param.sfo, `--paid 0x3800000000000035`
+  und die Piglet-authinfo; sonst liefert `eglGetDisplay` keine Anzeige.
+- Mit diesen Rechten lädt das System Bibliotheken nicht von selbst: VideoOut, AudioOut, Pad,
+  UserService, CommonDialog usw. mit `sceSysmoduleLoadModuleInternal` laden, sonst Absturz beim
+  ersten Aufruf.
+- `sceSystemServiceHideSplashScreen()` nach dem Grafikstart, sonst verdeckt der Startbildschirm die App.
+- Beenden über `sceSystemServiceLoadExec("exit")`; Rückkehr aus `main()` gilt als Absturz.
+- Offen: Die Bildschirmtastatur (sceImeDialog) bricht beim ersten Zeichen mit „abgebrochen“ ab,
+  unabhängig von Typ, Benutzer, Puffer und Zeichenweg (KbdTest 1.00). KbdTest 1.01 prüft
+  zusätzlich libSceIme/ImeBackend, KbdTestN dieselben Tests mit normalen App-Rechten
+  (`PK_RIGHTS=normal`).
 
 ## PinLock
 
@@ -71,6 +90,8 @@ make -C pinlock/plugin            # pinlock.prx
 make -C pinlock/app pkg           # PinLock-Paket
 make -C hiflix pkg                # HiFlix-Paket
 make -C hiflix host               # PC-Testversion (SDL2, System-FFmpeg)
+make -C kbdtest pkg               # Tastatur-Test (Piglet-Rechte)
+make -C kbdtest -f Makefile.normal pkg   # Tastatur-Test (normale Rechte)
 ```
 
 FFmpeg für die PS4: `hiflix/tools/build-ffmpeg-ps4.sh` (einmalig, nach `~/opt/ps4deps/ffmpeg-ps4`).

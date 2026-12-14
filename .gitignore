@@ -8,3 +8,4 @@ dist/
 *.pkg
 pinlock/plugin/build/
 hiflix/tmdb.key
+build_n/

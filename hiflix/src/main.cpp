@@ -908,6 +908,10 @@ void draw_settings(App &a) {
         "(wie PigFlix). Benutzername und Passwort sind die HiDrive-Zugangsdaten; sie werden nur "
         "auf dieser Konsole gespeichert.";
     if (!a.lib.status.empty()) note = "Letzter Fehler: " + a.lib.status;
+#ifndef PK_APP_VERSION
+#define PK_APP_VERSION "PC"
+#endif
+    note += "   ·   Version " PK_APP_VERSION;
     font::draw_wrapped(f.regular, 26, note, x, y, w, theme::TEXT_FAINT, 4);
     hints({{"x", "Auswählen"}, {"o", "Zurück"}});
 }

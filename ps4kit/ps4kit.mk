@@ -38,9 +38,9 @@ $(foreach s,$(ALL_SRCS) $(PK_HOST_SRCS),$(eval $(call pk_host_rule,$(s))))
 
 # --- PS4 ----------------------------------------------------------------------------
 TC           := $(OO_PS4_TOOLCHAIN)
-PS4_DIR      := build
+PS4_DIR      ?= build
 PS4_TARGET   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -march=btver2
-PS4_CFLAGS   := $(PS4_TARGET) -O2 -Wall -Wno-unused-function -DPK_PS4 -isysroot $(TC) -isystem $(TC)/include \
+PS4_CFLAGS   := $(PS4_TARGET) -O2 -Wall -Wno-unused-function -DPK_PS4 -DPK_APP_VERSION=\"$(PKG_VERSION)\" -isysroot $(TC) -isystem $(TC)/include \
                 -I$(PK)/src $(APP_CFLAGS) $(PS4_EXTRA_CFLAGS)
 PS4_CXXFLAGS := $(PS4_CFLAGS) -std=gnu++17 -isystem $(TC)/include/c++/v1
 PS4_LIBS     := $(PS4_EXTRA_LIBS) -lc -lm -lc++ -lkernel -lclang_rt.builtins-x86_64 -lSceSysmodule \
@@ -49,6 +49,7 @@ PS4_LIBS     := $(PS4_EXTRA_LIBS) -lc -lm -lc++ -lkernel -lclang_rt.builtins-x86
 PS4_LDFLAGS  := -m elf_x86_64 -pie --script $(TC)/link.x --eh-frame-hdr --wrap=pthread_create \
                 -L$(TC)/lib $(PS4_EXTRA_LDFLAGS) $(PS4_LIBS) $(TC)/lib/crt1.o
 # Rechte für Piglet (wie im OpenOrbis-Piglet-Beispiel)
+PK_RIGHTS    ?= piglet
 AUTHINFO     := 000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 
 PS4_OBJS     := $(foreach s,$(ALL_SRCS) $(PK_PS4_SRCS),$(PS4_DIR)/$(call pk_obj,$(s)))
@@ -59,8 +60,12 @@ $(PS4_DIR)/$(APP_NAME).elf: $(PS4_OBJS)
 	ld.lld $(PS4_OBJS) -o $@ $(PS4_LDFLAGS)
 
 $(PS4_DIR)/eboot.bin: $(PS4_DIR)/$(APP_NAME).elf
-	$(TC)/bin/linux/create-fself -in=$< -out=$(PS4_DIR)/$(APP_NAME).oelf --eboot $@ --paid 0x3800000000000011 \
+ifeq ($(PK_RIGHTS),piglet)
+	$(TC)/bin/linux/create-fself -in=$< -out=$(PS4_DIR)/$(APP_NAME).oelf --eboot $@ --paid 0x3800000000000035 \
 		--authinfo $(AUTHINFO)
+else
+	$(TC)/bin/linux/create-fself -in=$< -out=$(PS4_DIR)/$(APP_NAME).oelf --eboot $@ --paid 0x3800000000000011
+endif
 
 define pk_ps4_rule
 $(PS4_DIR)/$(call pk_obj,$(1)): $(1)
@@ -88,19 +93,21 @@ pkg: $(PS4_DIR)/eboot.bin
 	  $(PKGTOOL) sfo_new sce_sys/param.sfo && \
 	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1 && \
 	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo APP_VER --type Utf8 --maxsize 8 --value '$(PKG_VERSION)' && \
-	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 4 --value 0 && \
-	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value 'gd' && \
+	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 18 --value 0 && \
+	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value 'gde' && \
+	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo FORMAT --type Utf8 --maxsize 4 --value 'obs' && \
 	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo CONTENT_ID --type Utf8 --maxsize 48 --value '$(CONTENT_ID)' && \
 	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0 && \
-	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 0 && \
+	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 1020 && \
 	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo TITLE --type Utf8 --maxsize 128 --value '$(TITLE)' && \
 	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value '$(TITLE_ID)' && \
 	  $(PKGTOOL) sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value '$(PKG_VERSION)'
 	cd $(STAGE) && $(TC)/bin/linux/create-gp4 -out pkg.gp4 --content-id=$(CONTENT_ID) \
 	  --files "$$(find . -type f ! -name pkg.gp4 | sed 's|^\./||' | tr '\n' ' ')"
 	cd $(STAGE) && $(PKGTOOL) pkg_build pkg.gp4 .
-	mkdir -p $(DIST) && mv $(STAGE)/$(CONTENT_ID).pkg $(DIST)/
-	@echo "Paket: $(DIST)/$(CONTENT_ID).pkg"
+	mkdir -p $(DIST) && rm -f $(DIST)/$(TITLE)-*.pkg $(DIST)/$(CONTENT_ID).pkg && \
+	  mv $(STAGE)/$(CONTENT_ID).pkg $(DIST)/$(TITLE)-$(PKG_VERSION).pkg
+	@echo "Paket: $(DIST)/$(TITLE)-$(PKG_VERSION).pkg"
 
 clean:
 	rm -rf $(HOST_DIR) $(PS4_DIR)

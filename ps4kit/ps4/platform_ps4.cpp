@@ -13,6 +13,7 @@
 #include <orbis/ImeDialog.h>
 #include <orbis/Pad.h>
 #include <orbis/Sysmodule.h>
+#include <orbis/SystemService.h>
 #include <orbis/UserService.h>
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
@@ -24,6 +25,7 @@
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 // Tabelle der vorkompilierten Shader in libScePrecompiledShaders.
@@ -54,6 +56,7 @@ namespace {
 
 std::string g_name = "app", g_data;
 FILE *g_log = nullptr;
+uint32_t g_last_buttons = 0;
 pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 EGLDisplay g_display = EGL_NO_DISPLAY;
 EGLSurface g_surface = EGL_NO_SURFACE;
@@ -75,11 +78,13 @@ int g_vo_back = 0;
 int64_t g_flip_id = 0;
 
 bool init_videoout() {
+    log("VideoOut: öffnen");
     g_video = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, nullptr);
     if (g_video < 0) {
         log("sceVideoOutOpen 0x%08X", g_video);
         return false;
     }
+    log("VideoOut: Handle %d", g_video);
     if (sceKernelCreateEqueue(&g_flip_queue, "pk flip") < 0) return false;
     sceVideoOutAddFlipEvent(g_flip_queue, g_video, nullptr);
     const size_t total = VO_STRIDE * VO_BUFFERS;
@@ -90,17 +95,20 @@ bool init_videoout() {
         log("Direktspeicher für VideoOut 0x%08X", rc);
         return false;
     }
+    log("VideoOut: %zu Bytes Direktspeicher bei 0x%llx", total, (unsigned long long)phys);
     rc = sceKernelMapDirectMemory(&mem, total, 0x33, 0, phys, 0x200000);
     if (rc < 0) {
         log("Direktspeicher abbilden 0x%08X", rc);
         return false;
     }
+    log("VideoOut: abgebildet bei %p", mem);
     memset(mem, 0, total);
     for (int i = 0; i < VO_BUFFERS; i++) g_vo_buf[i] = (char *)mem + (size_t)i * VO_STRIDE;
     OrbisVideoOutBufferAttribute attr;
     memset(&attr, 0, sizeof attr);
     // 0x80000000 = A8R8G8B8 sRGB, Kachelung 1 = linear, Pitch in Pixeln
     sceVideoOutSetBufferAttribute(&attr, 0x80000000, 1, 0, SCREEN_W, SCREEN_H, SCREEN_W);
+    log("VideoOut: Puffer registrieren");
     rc = sceVideoOutRegisterBuffers(g_video, 0, g_vo_buf, VO_BUFFERS, &attr);
     if (rc < 0) {
         log("sceVideoOutRegisterBuffers 0x%08X", rc);
@@ -115,7 +123,13 @@ bool init_videoout() {
 void present_videoout() {
     memcpy(g_vo_buf[g_vo_back], g_soft.data(), g_soft.size() * 4);
     const int64_t id = ++g_flip_id;
-    sceVideoOutSubmitFlip(g_video, g_vo_back, ORBIS_VIDEO_OUT_FLIP_VSYNC, id);
+    const int frc = sceVideoOutSubmitFlip(g_video, g_vo_back, ORBIS_VIDEO_OUT_FLIP_VSYNC, id);
+    if (id <= 1 || frc < 0) {
+        OrbisVideoOutFlipStatus fs;
+        memset(&fs, 0, sizeof fs);
+        sceVideoOutGetFlipStatus(g_video, &fs);
+        log("Bild %lld: Flip 0x%08X, angezeigt %lld, Tasten 0x%X", (long long)id, frc, (long long)fs.flipArg, g_last_buttons);
+    }
     // Warten, bis genau dieses Bild auf dem Schirm ist (gibt zugleich den Takt vor)
     for (int guard = 0; guard < 8; guard++) {
         OrbisVideoOutFlipStatus st;
@@ -149,6 +163,8 @@ GLuint load_binary(GLenum type, const char *name) {
 bool init_gpu() {
     const std::string lib = std::string("/") + sceKernelGetFsSandboxRandomWord() + "/common/lib/";
     int rc = 0;
+    int gnm = (int)sceKernelLoadStartModule((lib + "libSceGnmDriver.sprx").c_str(), 0, nullptr, 0, nullptr, nullptr);
+    log("GnmDriver 0x%08X", gnm);
     int piglet = (int)sceKernelLoadStartModule((lib + "libScePigletv2VSH.sprx").c_str(), 0, nullptr, 0, nullptr, &rc);
     int shaders =
         (int)sceKernelLoadStartModule((lib + "libScePrecompiledShaders.sprx").c_str(), 0, nullptr, 0, nullptr, &rc);
@@ -176,11 +192,16 @@ bool init_gpu() {
         return false;
     }
     g_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    EGLint major = 0, minor = 0;
-    if (g_display == EGL_NO_DISPLAY || !eglInitialize(g_display, &major, &minor)) {
-        log("EGL-Start fehlgeschlagen 0x%X", eglGetError());
+    if (g_display == EGL_NO_DISPLAY) {
+        log("eglGetDisplay fehlgeschlagen 0x%X", eglGetError());
         return false;
     }
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(g_display, &major, &minor)) {
+        log("eglInitialize fehlgeschlagen 0x%X", eglGetError());
+        return false;
+    }
+    log("EGL %d.%d", major, minor);
     eglBindAPI(EGL_OPENGL_ES_API);
     eglSwapInterval(g_display, 0);  // mit VSync blockiert eglSwapBuffers auf Piglet
     const EGLint attribs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
@@ -262,8 +283,16 @@ bool init(const AppInfo &info) {
     if (g_data.back() != '/') g_data += '/';
     make_dirs(g_data);
     g_log = fopen((g_data + "log.txt").c_str(), "w");
-    log("%s startet", info.name);
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
+#ifndef PK_APP_VERSION
+#define PK_APP_VERSION "?"
+#endif
+    log("%s %s startet", info.name, PK_APP_VERSION);
+    // Mit den Piglet-Rechten lädt das System diese Bibliotheken nicht von
+    // selbst; ein Aufruf in eine nicht geladene Bibliothek stürzt ab.
+    log("Module: System %d, VideoOut %d, AudioOut %d",
+        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE),
+        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT),
+        sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_AUDIOOUT));
     init_pad();  // Reihenfolge wie im OpenOrbis-Beispiel: erst Eingabe, dann GPU
     const bool force_soft = file_exists(g_data + "software-render");
     if (force_soft) log("Software-Zeichenweg erzwungen (software-render)");
@@ -271,13 +300,21 @@ bool init(const AppInfo &info) {
         if (!force_soft) log("Piglet nicht verfügbar - Software-Zeichenweg");
         if (!init_videoout()) return false;
     }
+    // Ohne das bleibt der PS4-Startbildschirm über der App liegen: man sieht
+    // die App nicht, und Systemdialoge (Tastatur) brechen sofort ab.
+    log("Startbildschirm ausblenden 0x%08X", sceSystemServiceHideSplashScreen());
     g_last = now();
     return true;
 }
 
 void shutdown() {
+    log("Beenden");
     if (g_log) fclose(g_log);
     g_log = nullptr;
+    // Aus main() zurückkehren wertet das System als Absturz (CE-34878-0).
+    // LoadExec("exit") ist der normale Weg zurück ins Hauptmenü.
+    sceSystemServiceLoadExec("exit", nullptr);
+    _exit(0);
 }
 
 uint32_t poll() {
@@ -289,6 +326,7 @@ uint32_t poll() {
     if (scePadReadState(g_pad, &d) != 0) return 0;
     if (!d.connected && d.buttons == 0 && d.leftStick.x == 0 && d.leftStick.y == 0) return 0;
     uint32_t b = d.buttons, held = 0;
+    g_last_buttons = b;
     if (b & ORBIS_PAD_BUTTON_UP) held |= BTN_UP;
     if (b & ORBIS_PAD_BUTTON_DOWN) held |= BTN_DOWN;
     if (b & ORBIS_PAD_BUTTON_LEFT) held |= BTN_LEFT;
@@ -421,8 +459,11 @@ int keyboard(const std::string &title, std::string &text, KeyboardKind kind, boo
              void (*redraw)(void *), void *ctx) {
     static bool loaded = false;
     if (!loaded) {
-        sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG);
-        sceCommonDialogInitialize();
+        // Ohne automatisches Nachladen (Piglet-Rechte) stürzt sceCommonDialogInitialize sonst ab
+        int cd = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_COMMON_DIALOG);
+        int ime = sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG);
+        int init = sceCommonDialogInitialize();
+        log("Tastatur: CommonDialog %d, ImeDialog %d, Init 0x%08X", cd, ime, init);
         loaded = true;
     }
     if (max_len < 1) max_len = 1;
@@ -436,8 +477,13 @@ int keyboard(const std::string &title, std::string &text, KeyboardKind kind, boo
     OrbisImeDialogSetting p;
     memset(&p, 0, sizeof p);
     p.userId = (uint32_t)g_user;
-    p.type = kind == KB_NUMBER ? ORBIS_TYPE_NUMBER : kind == KB_URL ? ORBIS_TYPE_TYPE_URL
-             : kind == KB_MAIL ? ORBIS_TYPE_MAIL : ORBIS_TYPE_DEFAULT;
+    // Einstellungen wie Jellyfin-PS4 (läuft auf FW 13): Mail-Tastatur und
+    // Standard-Tastatur mit Passwort-Option schlossen sich auf der Slim nach
+    // dem ersten Zeichen; Passwörter daher mit Basic-Latin.
+    (void)kind;
+    p.type = kind == KB_NUMBER ? ORBIS_TYPE_NUMBER : password ? ORBIS_TYPE_BASIC_LATIN : ORBIS_TYPE_DEFAULT;
+    p.supportedLanguages = 0;
+    p.enterLabel = ORBIS_BUTTON_LABEL_DEFAULT;
     p.option = password ? 0x4 : 0;  // SCE_IME_OPTION_PASSWORD
     p.maxTextLength = (uint32_t)max_len;
     p.inputTextBuffer = (wchar_t *)&buf[0];
@@ -447,17 +493,27 @@ int keyboard(const std::string &title, std::string &text, KeyboardKind kind, boo
     p.verticalAlignment = ORBIS_V_CENTER;
     p.title = (const wchar_t *)wtitle.c_str();
     int rc = sceImeDialogInit(&p, nullptr);
+    log("Tastatur: Init 0x%08X (Benutzer %d, Typ %d, max %d)", rc, (int)p.userId, (int)p.type, max_len);
     if (rc < 0) {
         log("sceImeDialogInit 0x%08X", rc);
         return -1;
     }
-    while (sceImeDialogGetStatus() == ORBIS_DIALOG_STATUS_RUNNING) {
+    // Auf der Konsole meldet der Dialog direkt nach Init noch nicht "läuft";
+    // erst "beendet" (STOPPED) heißt fertig. Ohne das schloss er sich sofort wieder.
+    int last = -1, waited = 0;
+    for (;;) {
+        int st = sceImeDialogGetStatus();
+        if (st != last) log("Tastatur: Status %d", st);
+        last = st;
+        if (st == ORBIS_DIALOG_STATUS_STOPPED) break;
+        if (st != ORBIS_DIALOG_STATUS_RUNNING && ++waited > 300) break;  // ~5 s ohne Start
         if (redraw) redraw(ctx);
         else sceKernelUsleep(16000);
     }
     OrbisDialogResult res;
     memset(&res, 0, sizeof res);
     sceImeDialogGetResult(&res);
+    log("Tastatur: Ergebnis %d", (int)res.endstatus);
     sceImeDialogTerm();
     if (res.endstatus != ORBIS_DIALOG_OK) return 0;
     text = from_utf16(buf.c_str());

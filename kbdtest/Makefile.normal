@@ -1,0 +1,14 @@
+# Zweite Testversion mit normalen App-Rechten (ohne Piglet-Rechte).
+PK        := ../ps4kit
+APP_NAME  := kbdtestn
+APP_SRCS  := src/main.cpp
+APP_CFLAGS := -DKBD_TITLE='"KbdTest normal"' -DKBD_DATA='"/data/kbdtestn"'
+PK_RIGHTS := normal
+PS4_DIR   := build_n
+TITLE       := KbdTestN
+TITLE_ID    := KBDT00002
+CONTENT_ID  := IV0000-KBDT00002_00-KBDTESTNPS400000
+PKG_VERSION := 01.01
+PKG_ASSETS  := $(PK)/assets/Inter-Regular.ttf $(PK)/assets/Inter-SemiBold.ttf $(PK)/assets/Inter-Bold.ttf \
+               $(PK)/assets/Inter-LICENSE.txt
+include $(PK)/ps4kit.mk
