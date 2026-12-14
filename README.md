@@ -8,6 +8,7 @@ Tastatur, Ton), mit einer PC-Version für Tests.
 | --- | --- | --- |
 | PinLock | `pinlock/dist/PinLock-<Version>.pkg` | Spiele und Ordner mit PIN sperren |
 | HiFlix | `dist/HiFlix-<Version>.pkg` | Filme und Serien aus HiDrive |
+| HiStart | `dist/HiStart-<Version>.pkg` | Eigener Starter: Spiele als Raster/Coverflow, Ordner als Reiter |
 | KbdTest | `dist/KbdTest-<Version>.pkg`, `dist/KbdTestN-<Version>.pkg` | Diagnose der Bildschirmtastatur |
 
 Die Version (`PKG_VERSION` im Makefile der App) steht im Dateinamen, im Protokoll und bei HiFlix
@@ -89,6 +90,7 @@ source env.sh
 make -C pinlock/plugin            # pinlock.prx
 make -C pinlock/app pkg           # PinLock-Paket
 make -C hiflix pkg                # HiFlix-Paket
+make -C histart pkg               # HiStart-Paket
 make -C hiflix host               # PC-Testversion (SDL2, System-FFmpeg)
 make -C kbdtest pkg               # Tastatur-Test (Piglet-Rechte)
 make -C kbdtest -f Makefile.normal pkg   # Tastatur-Test (normale Rechte)

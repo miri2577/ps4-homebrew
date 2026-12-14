@@ -12,7 +12,7 @@ APP_CFLAGS := -I../common -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DS
 TITLE       := PinLock
 TITLE_ID    := PINL00001
 CONTENT_ID  := IV0000-PINL00001_00-PINLOCKPS4000000
-PKG_VERSION := 01.05
+PKG_VERSION := 01.06
 PKG_ASSETS  := $(PK)/assets/Inter-Regular.ttf $(PK)/assets/Inter-SemiBold.ttf $(PK)/assets/Inter-LICENSE.txt \
                ../dist/pinlock.prx
 

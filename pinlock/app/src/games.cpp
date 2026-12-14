@@ -125,12 +125,32 @@ Library load_library(const std::string &tmp_dir) {
 
     std::string copy = tmp_dir + "app.db.copy";
     if (copy_file(pk::sys_path(APP_DB), copy)) {
+        // Auf der PS4 scheitert das normale Öffnen (Sperren/Dateisystem der
+        // Sandbox). Deshalb nacheinander: unveränderlich, ohne Sperren, normal.
+        struct Try { std::string name; int flags; const char *vfs; };
+        const Try tries[] = {
+            {"file:" + copy + "?immutable=1", SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr},
+            {copy, SQLITE_OPEN_READONLY, "unix-none"},
+            {copy, SQLITE_OPEN_READONLY, nullptr},
+        };
         sqlite3 *db = nullptr;
-        if (sqlite3_open_v2(copy.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        bool opened = false;
+        for (const Try &t : tries) {
+            int rc = sqlite3_open_v2(t.name.c_str(), &db, t.flags, t.vfs);
+            if (rc == SQLITE_OK) rc = sqlite3_exec(db, "SELECT count(*) FROM sqlite_master", nullptr, nullptr, nullptr);
+            if (rc == SQLITE_OK) {
+                opened = true;
+                pk::log("app.db geöffnet (%s%s)", t.vfs ? t.vfs : "Standard", t.flags & SQLITE_OPEN_URI ? ", immutable" : "");
+                break;
+            }
+            pk::log("app.db: öffnen fehlgeschlagen (%s): %d %s", t.vfs ? t.vfs : "Standard", rc,
+                    db ? sqlite3_errmsg(db) : "-");
+            sqlite3_close(db);
+            db = nullptr;
+        }
+        if (opened) {
             read_appdb(db, games, folders, lib.note);
             lib.source = "app.db";
-        } else {
-            pk::log("app.db: öffnen fehlgeschlagen");
         }
         sqlite3_close(db);
         remove(copy.c_str());
