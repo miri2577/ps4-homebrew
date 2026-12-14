@@ -25,7 +25,7 @@ extern "C" {
 
 namespace {
 
-constexpr int RING = 4;                          // fertige RGBA-Bilder
+constexpr int RING = 8;                          // fertige RGBA-Bilder
 constexpr size_t MAX_QUEUE = 24u * 1024 * 1024;  // Paketpuffer gesamt
 
 struct Pkt {
@@ -457,7 +457,10 @@ struct Player::Impl {
             }
             hw_need_ps = false;
             int64_t ts = o->pts != AV_NOPTS_VALUE ? o->pts : o->dts;
-            if (!hw->decode(data, n, ts, out)) {
+            double d0 = pk::now();
+            bool ok = hw->decode(data, n, ts, out);
+            prod_note_decode(pk::now() - d0);
+            if (!ok) {
                 hw_errors++;
                 if ((!hw_seen_picture && hw_errors >= 8) || hw_errors >= 200) {
                     av_packet_free(&o);
@@ -473,6 +476,27 @@ struct Player::Impl {
     }
 
     // Ein Bild vom Hardware-Dekoder umrechnen und in den Ring legen.
+    // Messwerte des Erzeugers (Videothread), alle 5 s ins Protokoll
+    double prod_log = 0, prod_dec_sum = 0, prod_dec_max = 0, prod_lead_min = 1e9, prod_lead_sum = 0, prod_wait = 0;
+    int prod_dec_n = 0, prod_pics = 0;
+    void prod_note_decode(double dt) {
+        prod_dec_sum += dt;
+        prod_dec_max = std::max(prod_dec_max, dt);
+        prod_dec_n++;
+        double t = pk::now();
+        if (prod_log == 0) prod_log = t;
+        if (t - prod_log >= 5) {
+            pk::log("Erzeuger: %d Pakete, Dekodieren %.1f ms (max %.1f), %d Bilder, Vorlauf %.0f ms (min %.0f), Warten auf Ring %.0f ms",
+                    prod_dec_n, prod_dec_n ? prod_dec_sum / prod_dec_n * 1000 : 0, prod_dec_max * 1000, prod_pics,
+                    prod_pics ? prod_lead_sum / prod_pics * 1000 : 0, prod_pics ? prod_lead_min * 1000 : 0,
+                    prod_wait * 1000);
+            prod_log = t;
+            prod_dec_sum = prod_dec_max = prod_lead_sum = prod_wait = 0;
+            prod_lead_min = 1e9;
+            prod_dec_n = prod_pics = 0;
+        }
+    }
+
     bool deliver_picture(const hwdec::Picture &pic, double pts, int cur_serial) {
         AVStream *st = fmt->streams[vstream];
         const bool bt709 = st->codecpar->color_space == AVCOL_SPC_BT709 ||
@@ -490,6 +514,7 @@ struct Player::Impl {
     template <typename Fn>
     bool deliver_with(int w, int h, double pts, int cur_serial, AVRational sar, Fn convert) {
         Frame *slot = nullptr;
+        double w0 = pk::now();
         while (!abort && serial == cur_serial) {
             {
                 jobs::Lock l(m);
@@ -502,6 +527,11 @@ struct Player::Impl {
         }
         if (!slot || serial != cur_serial) return false;
         double t0 = pk::now();
+        prod_wait += t0 - w0;
+        double lead = pts - clock();
+        prod_lead_sum += lead;
+        prod_lead_min = std::min(prod_lead_min, lead);
+        prod_pics++;
         slot->rgba.resize((size_t)padded_width(w) * h * 4);
         convert(slot->rgba.data());
         convert_ms = convert_ms * 0.9 + (pk::now() - t0) * 1000 * 0.1;
