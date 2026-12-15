@@ -89,18 +89,39 @@ static void kill_game(const char *msg) {
 
 // --- Einstieg ----------------------------------------------------------------
 
-int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
+// Die eigentliche Arbeit läuft in einem eigenen Thread: GoldHEN ruft
+// plugin_load mit kleinem, nicht auf 16 Byte ausgerichtetem Stapel auf
+// (SSE-Befehle stürzen dort mit SIGBUS ab).
+static void *pin_worker(void *arg);
+
+__attribute__((force_align_arg_pointer)) int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
     final_printf("[pinlock] Plugin %s geladen\n", g_pluginName);
+    OrbisPthreadAttr attr;
+    OrbisPthread tid;
+    scePthreadAttrInit(&attr);
+    scePthreadAttrSetstacksize(&attr, 1024 * 1024);
+    int rc = scePthreadCreate(&tid, &attr, pin_worker, NULL, "pinlock");
+    scePthreadAttrDestroy(&attr);
+    if (rc != 0) {
+        final_printf("[pinlock] Thread nicht startbar: 0x%08x\n", rc);
+        return 0;
+    }
+    scePthreadJoin(tid, NULL);
+    return 0;
+}
+
+static void *pin_worker(void *arg) {
+    (void)arg;
 
     struct proc_info pi;
     if (sys_sdk_proc_info(&pi) != 0) {
         final_printf("[pinlock] keine Prozessinfo\n");
-        return 0;
+        return NULL;
     }
 
     static pl_config cfg;  // groß, nicht auf den Stack
-    if (!pl_config_load(&cfg, PINLOCK_CONFIG)) return 0;
-    if (!pl_is_locked(&cfg, pi.titleid)) return 0;
+    if (!pl_config_load(&cfg, PINLOCK_CONFIG)) return NULL;
+    if (!pl_is_locked(&cfg, pi.titleid)) return NULL;
 
     pl_log("%s ist gesperrt, frage PIN ab", pi.titleid);
     if (!pl_has_pin(&cfg)) {
@@ -147,7 +168,7 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
             pl_state_save(&st, PINLOCK_STATE);
             pinpad_close();
             pl_log("%s: PIN korrekt", pi.titleid);
-            return 0;
+            return NULL;
         }
 
         st.fails++;

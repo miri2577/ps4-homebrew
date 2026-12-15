@@ -32,6 +32,7 @@ struct Item {
     std::string video;  // Film: Hauptdatei
     int64_t video_size = 0;
     bool meta = false;
+    bool manual = false;  // Zuordnung von Hand gewählt
     int64_t tried = 0;
 
     std::string title() const;  // bereinigter Titel
@@ -42,6 +43,25 @@ struct Episode {
     int64_t size = 0;
     int number = -1;
     std::string title, overview, still;  // aus TMDB, falls vorhanden
+    int runtime = 0;                      // Minuten
+    std::string air_date;                 // JJJJ-MM-TT
+};
+
+// Zusatzinfos von TMDB für die Detailseite (bei Bedarf geladen)
+struct CastMember {
+    std::string name, role, photo;
+};
+
+struct Details {
+    std::string tagline, certification, director, original_title, status, genres;
+    int runtime = 0, seasons = 0, episodes = 0;
+    std::vector<CastMember> cast;
+};
+
+// Treffer der Titelsuche (Zuordnung ändern)
+struct SearchHit {
+    int id = 0;
+    std::string title, year, poster, overview;
 };
 
 struct Season {
@@ -82,11 +102,22 @@ public:
     void set_progress(const std::string &video, double pos, double dur);
     const Progress *progress_for(const std::string &video) const;
 
+    // Zusatzinfos (Speicher- und Plattencache). done kommt im Hauptthread.
+    void details(const Item &item, std::function<void(const Details &, bool ok)> done);
+    // TMDB durchsuchen (Film oder Serie)
+    void search(bool series, const std::string &query,
+                std::function<void(std::vector<SearchHit>, std::string err)> done);
+    // Eintrag fest einem TMDB-Titel zuordnen; bleibt auch nach "Cache leeren".
+    void assign(const std::string &path, bool series, int tmdb_id, std::function<void(std::string err)> done);
+
     // Zuletzt angesehen (neueste zuerst), Videopfad + zugehöriger Eintrag
     std::vector<std::pair<std::string, const Item *>> continue_watching(size_t max) const;
 
 private:
     void fill_meta();
+    void save_overrides();
+    std::map<std::string, int> overrides_;  // Pfad -> TMDB-ID
+    std::map<std::string, Details> details_;  // "movie/123" -> Infos
 };
 
 // Zugangsdaten prüfen (Hintergrund): "" = ok, sonst Fehlermeldung.

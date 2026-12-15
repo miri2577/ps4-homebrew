@@ -9,6 +9,7 @@
 #include "pk.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -269,11 +270,39 @@ std::vector<const json::Value *> tmdb_search(const Config &cfg, const json::Valu
     return out;
 }
 
+// Treffer (Suche oder Abruf per ID) in den Eintrag übernehmen.
+void apply_meta(Item &item, const json::Value &m, const std::string &fyear) {
+    item.tmdb_id = (int)m["id"].integer();
+    item.poster = m["poster_path"].str();
+    item.backdrop = m["backdrop_path"].str();
+    item.overview = m["overview"].str();
+    std::string date = m["release_date"].str(m["first_air_date"].str());
+    item.year = date.size() >= 4 ? date.substr(0, 4) : fyear;
+    item.rating = m["vote_average"].num();
+    std::string g;
+    for (auto &id : m["genre_ids"].arr)
+        if (const char *n = genre_name((int)id.integer())) g += (g.empty() ? "" : ", ") + std::string(n);
+    for (auto &gv : m["genres"].arr) {  // Abruf per ID liefert Namen
+        std::string n = gv["name"].str();
+        if (!n.empty()) g += (g.empty() ? "" : ", ") + n;
+    }
+    item.genres = g;
+    if (m["runtime"].integer() > 0) item.runtime = (int)m["runtime"].integer();
+}
+
 // Sucht und füllt die Metadaten eines Eintrags. Liefert false bei Netzfehler.
-bool lookup(const Config &cfg, Item &item) {
+// forced > 0: von Hand gewählte TMDB-ID, keine Suche.
+bool lookup(const Config &cfg, Item &item, int forced = 0) {
     const std::string kind = item.series ? "tv" : "movie";
     const std::string title = item.title();
     const std::string fyear = titles::year(item.name);
+    if (forced > 0) {
+        json::Value m;
+        if (!tmdb_get(cfg.tmdb_key, "/" + kind + "/" + std::to_string(forced), "&language=" + cfg.lang, m)) return false;
+        apply_meta(item, m, fyear);
+        item.manual = true;
+        return true;
+    }
     auto search = [&](const std::string &k, const std::string &q, const std::string &year, json::Value &store) {
         std::string query = "&language=" + cfg.lang + "&query=" + http::url_encode(q);
         if (!year.empty()) query += "&year=" + year;
@@ -311,22 +340,7 @@ bool lookup(const Config &cfg, Item &item) {
         if (item.year.empty()) item.year = fyear;
         return true;
     }
-    const json::Value &m = *results[0];
-    item.tmdb_id = (int)m["id"].integer();
-    item.poster = m["poster_path"].str();
-    item.backdrop = m["backdrop_path"].str();
-    item.overview = m["overview"].str();
-    std::string date = m["release_date"].str(m["first_air_date"].str());
-    item.year = date.size() >= 4 ? date.substr(0, 4) : fyear;
-    item.rating = m["vote_average"].num();
-    std::string g;
-    for (auto &id : m["genre_ids"].arr) {
-        if (const char *n = genre_name((int)id.integer())) {
-            if (!g.empty()) g += ", ";
-            g += n;
-        }
-    }
-    item.genres = g;
+    apply_meta(item, *results[0], fyear);
     return true;
 }
 
@@ -349,6 +363,7 @@ json::Value to_json(const Item &i) {
     if (!i.video.empty()) v.set("video", json::Value::string(i.video));
     if (i.video_size > 0) v.set("size", json::Value::number((double)i.video_size));
     v.set("meta", json::Value::boolean_(i.meta));
+    if (i.manual) v.set("manual", json::Value::boolean_(true));
     if (i.tried > 0) v.set("tried", json::Value::number((double)i.tried));
     return v;
 }
@@ -370,6 +385,7 @@ Item from_json(const json::Value &v) {
     i.video = v["video"].str();
     i.video_size = v["size"].integer();
     i.meta = v["meta"].boolean();
+    i.manual = v["manual"].boolean();
     i.tried = v["tried"].integer();
     return i;
 }
@@ -441,7 +457,10 @@ void Library::load() {
             progress[kv.first] = p;
         }
     }
-    pk::log("Bibliothek: %zu Filme, %zu Serien aus dem Cache", movies.size(), series.size());
+    if (pk::read_file(pk::data_path("overrides.json"), s) && json::parse(s, v))
+        for (auto &kv : v.obj) overrides_[kv.first] = (int)kv.second.integer();
+    pk::log("Bibliothek: %zu Filme, %zu Serien aus dem Cache, %zu Zuordnungen von Hand", movies.size(), series.size(),
+            overrides_.size());
 }
 
 void Library::save_config() {
@@ -465,6 +484,12 @@ void Library::save_cache() {
     v.set("movies", std::move(m));
     v.set("series", std::move(se));
     pk::write_file(pk::data_path("library.json"), json::write(v));
+}
+
+void Library::save_overrides() {
+    json::Value v = json::Value::object();
+    for (auto &kv : overrides_) v.set(kv.first, json::Value::number(kv.second));
+    pk::write_file(pk::data_path("overrides.json"), json::write(v));
 }
 
 void Library::save_progress() {
@@ -639,20 +664,24 @@ void Library::fill_meta() {
     std::vector<Item> todo;
     for (auto *list : {&movies, &series})
         for (auto &i : *list) {
-            if (i.meta && !i.poster.empty()) continue;
-            if (i.meta && i.tried > 0 && now - i.tried < 7 * 86400) continue;
+            auto ov = overrides_.find(i.path);
+            bool forced_stale = ov != overrides_.end() && i.tmdb_id != ov->second;
+            if (!forced_stale && i.meta && !i.poster.empty()) continue;
+            if (!forced_stale && i.meta && i.tried > 0 && now - i.tried < 7 * 86400) continue;
             todo.push_back(i);
         }
     if (todo.empty()) return;
     pk::log("TMDB: %zu Einträge nachschlagen", todo.size());
     Config c = cfg;
     auto items = std::make_shared<std::vector<Item>>(std::move(todo));
-    net::pool().post([this, c, items, now]() {
+    auto ov = std::make_shared<std::map<std::string, int>>(overrides_);
+    net::pool().post([this, c, items, now, ov]() {
         int count = 0;
         for (Item &it : *items) {
             Item copy = it;
             copy.tried = now;
-            if (!lookup(c, copy)) continue;  // Netzfehler: beim nächsten Mal
+            auto f = ov->find(copy.path);
+            if (!lookup(c, copy, f == ov->end() ? 0 : f->second)) continue;  // Netzfehler: beim nächsten Mal
             copy.meta = true;
             count++;
             jobs::post_main([this, copy, count]() {
@@ -666,6 +695,8 @@ void Library::fill_meta() {
                             i.rating = copy.rating;
                             i.genres = copy.genres;
                             i.tmdb_id = copy.tmdb_id;
+                            i.manual = copy.manual;
+                            if (copy.runtime > 0) i.runtime = copy.runtime;
                             i.meta = true;
                             i.tried = copy.tried;
                         }
@@ -736,6 +767,8 @@ void Library::seasons(const Item &item, std::function<void(std::vector<Season>, 
                                 e.title = ep["name"].str();
                                 e.overview = ep["overview"].str();
                                 e.still = ep["still_path"].str();
+                                e.runtime = (int)ep["runtime"].integer();
+                                e.air_date = ep["air_date"].str();
                             }
                     }
                 }
@@ -752,5 +785,201 @@ void check_login(const Config &cfg, std::function<void(std::string)> done) {
         std::string err;
         list_dir(c, "/", e, err);
         jobs::post_main([done, err]() { done(err); });
+    });
+}
+
+// --- Zusatzinfos, Suche, Zuordnung --------------------------------------------------------
+
+namespace {
+
+json::Value details_to_json(const Details &d) {
+    json::Value v = json::Value::object();
+    v.set("tagline", json::Value::string(d.tagline));
+    v.set("cert", json::Value::string(d.certification));
+    v.set("director", json::Value::string(d.director));
+    v.set("original", json::Value::string(d.original_title));
+    v.set("status", json::Value::string(d.status));
+    v.set("genres", json::Value::string(d.genres));
+    v.set("runtime", json::Value::number(d.runtime));
+    v.set("seasons", json::Value::number(d.seasons));
+    v.set("episodes", json::Value::number(d.episodes));
+    json::Value c = json::Value::array();
+    for (auto &m : d.cast) {
+        json::Value x = json::Value::object();
+        x.set("n", json::Value::string(m.name));
+        x.set("r", json::Value::string(m.role));
+        x.set("p", json::Value::string(m.photo));
+        c.push(std::move(x));
+    }
+    v.set("cast", std::move(c));
+    return v;
+}
+
+Details details_from_json(const json::Value &v) {
+    Details d;
+    d.tagline = v["tagline"].str();
+    d.certification = v["cert"].str();
+    d.director = v["director"].str();
+    d.original_title = v["original"].str();
+    d.status = v["status"].str();
+    d.genres = v["genres"].str();
+    d.runtime = (int)v["runtime"].integer();
+    d.seasons = (int)v["seasons"].integer();
+    d.episodes = (int)v["episodes"].integer();
+    for (auto &x : v["cast"].arr) d.cast.push_back({x["n"].str(), x["r"].str(), x["p"].str()});
+    return d;
+}
+
+// TMDB-Antwort (mit credits + Altersfreigaben) auswerten
+Details parse_details(const json::Value &m, bool series) {
+    Details d;
+    d.tagline = m["tagline"].str();
+    d.original_title = m[series ? "original_name" : "original_title"].str();
+    std::string title = m[series ? "name" : "title"].str();
+    if (d.original_title == title) d.original_title.clear();
+    for (auto &g : m["genres"].arr) d.genres += (d.genres.empty() ? "" : ", ") + g["name"].str();
+    if (series) {
+        if (!m["episode_run_time"].arr.empty()) d.runtime = (int)m["episode_run_time"].arr[0].integer();
+        d.seasons = (int)m["number_of_seasons"].integer();
+        d.episodes = (int)m["number_of_episodes"].integer();
+        std::string st = m["status"].str();
+        d.status = st == "Ended" ? "Beendet" : st == "Returning Series" ? "Wird fortgesetzt" : st == "Canceled" ? "Abgesetzt" : "";
+        for (auto &c : m["created_by"].arr) d.director += (d.director.empty() ? "" : ", ") + c["name"].str();
+        for (auto &r : m["content_ratings"]["results"].arr)
+            if (r["iso_3166_1"].str() == "DE") d.certification = r["rating"].str();
+    } else {
+        d.runtime = (int)m["runtime"].integer();
+        for (auto &c : m["credits"]["crew"].arr)
+            if (c["job"].str() == "Director") d.director += (d.director.empty() ? "" : ", ") + c["name"].str();
+        for (auto &r : m["release_dates"]["results"].arr)
+            if (r["iso_3166_1"].str() == "DE")
+                for (auto &rd : r["release_dates"].arr)
+                    if (!rd["certification"].str().empty()) {
+                        d.certification = rd["certification"].str();
+                        break;
+                    }
+    }
+    for (auto &c : m["credits"]["cast"].arr) {
+        if (d.cast.size() >= 12) break;
+        d.cast.push_back({c["name"].str(), c["character"].str(), c["profile_path"].str()});
+    }
+    return d;
+}
+
+}  // namespace
+
+void Library::details(const Item &item, std::function<void(const Details &, bool)> done) {
+    if (item.tmdb_id <= 0 || cfg.tmdb_key.empty()) {
+        done(Details{}, false);
+        return;
+    }
+    const std::string kind = item.series ? "tv" : "movie";
+    const std::string key = kind + "/" + std::to_string(item.tmdb_id);
+    auto it = details_.find(key);
+    if (it != details_.end()) {
+        done(it->second, true);
+        return;
+    }
+    const std::string file = pk::data_path("details/" + kind + "_" + std::to_string(item.tmdb_id) + ".json");
+    std::string s;
+    json::Value v;
+    if (pk::read_file(file, s) && json::parse(s, v) && pk::unix_time() - v["at"].integer() < 30 * 86400) {
+        details_[key] = details_from_json(v);
+        done(details_[key], true);
+        return;
+    }
+    Config c = cfg;
+    bool series = item.series;
+    int id = item.tmdb_id;
+    net::pool().post([this, c, kind, key, file, series, id, done]() {
+        json::Value m;
+        std::string extra = series ? "credits,content_ratings" : "credits,release_dates";
+        bool ok = tmdb_get(c.tmdb_key, "/" + kind + "/" + std::to_string(id),
+                           "&language=" + c.lang + "&append_to_response=" + extra, m);
+        Details d = ok ? parse_details(m, series) : Details{};
+        jobs::post_main([this, key, file, d, ok, done]() {
+            if (ok) {
+                details_[key] = d;
+                json::Value v = details_to_json(d);
+                v.set("at", json::Value::number((double)pk::unix_time()));
+                pk::make_dirs(pk::data_path("details"));
+                pk::write_file(file, json::write(v));
+            }
+            done(d, ok);
+        });
+    });
+}
+
+void Library::search(bool series, const std::string &query,
+                     std::function<void(std::vector<SearchHit>, std::string)> done) {
+    Config c = cfg;
+    net::pool().post([c, series, query, done]() {
+        json::Value v;
+        std::vector<SearchHit> hits;
+        std::string err;
+        // Jahr am Ende ("Heat 1995") als Filter nutzen
+        std::string q = query, year;
+        if (q.size() > 5 && q[q.size() - 5] == ' ' && isdigit((unsigned char)q.back()) &&
+            atoi(q.substr(q.size() - 4).c_str()) > 1880) {
+            year = q.substr(q.size() - 4);
+            q = q.substr(0, q.size() - 5);
+        }
+        std::string extra = "&language=" + c.lang + "&query=" + http::url_encode(q);
+        if (!year.empty()) extra += series ? "&first_air_date_year=" + year : "&year=" + year;
+        if (!tmdb_get(c.tmdb_key, std::string("/search/") + (series ? "tv" : "movie"), extra, v)) {
+            err = "TMDB nicht erreichbar";
+        } else {
+            for (auto &m : v["results"].arr) {
+                SearchHit h;
+                h.id = (int)m["id"].integer();
+                h.title = m[series ? "name" : "title"].str();
+                std::string date = m[series ? "first_air_date" : "release_date"].str();
+                h.year = date.size() >= 4 ? date.substr(0, 4) : "";
+                h.poster = m["poster_path"].str();
+                h.overview = m["overview"].str();
+                if (h.id > 0) hits.push_back(h);
+                if (hits.size() >= 20) break;
+            }
+        }
+        jobs::post_main([done, hits, err]() { done(hits, err); });
+    });
+}
+
+void Library::assign(const std::string &path, bool is_series, int tmdb_id, std::function<void(std::string)> done) {
+    Item probe;
+    for (auto *list : {&movies, &series})
+        for (auto &i : *list)
+            if (i.path == path) probe = i;
+    if (probe.path.empty()) {
+        done("Eintrag nicht gefunden");
+        return;
+    }
+    probe.series = is_series;
+    Config c = cfg;
+    net::pool().post([this, c, probe, tmdb_id, done]() {
+        Item copy = probe;
+        bool ok = lookup(c, copy, tmdb_id);
+        jobs::post_main([this, copy, ok, tmdb_id, done]() {
+            if (!ok) {
+                done("TMDB nicht erreichbar");
+                return;
+            }
+            overrides_[copy.path] = tmdb_id;
+            save_overrides();
+            for (auto *list : {&movies, &this->series})
+                for (auto &i : *list)
+                    if (i.path == copy.path) {
+                        Item keep = i;
+                        i = copy;
+                        i.video = keep.video;
+                        i.video_size = keep.video_size;
+                        i.modified = keep.modified;
+                        i.meta = true;
+                        i.tried = pk::unix_time();
+                    }
+            save_cache();
+            pk::log("Zuordnung: %s -> %d", copy.path.c_str(), tmdb_id);
+            done("");
+        });
     });
 }

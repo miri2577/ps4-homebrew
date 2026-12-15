@@ -14,7 +14,7 @@ vpath %.c source ../common
 LIBS    := -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule
 CFLAGS  := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 -Wall -fcolor-diagnostics \
            -D__FINAL__=1 -D__USE_PRINTF__ -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include \
-           -I$(GH_SDK)/include -Isource -I../common -I../../ps4kit/third_party -DPL_FONT=\"$(abspath ../../ps4kit/assets/Inter-SemiBold.ttf)\" -Wno-unused-function
+           -I$(GH_SDK)/include -Isource -I../common -I../../ps4kit/third_party -DPL_FONT=\"$(abspath ../../ps4kit/assets/Inter-SemiBold.ttf)\" -Wno-unused-function -mstackrealign
 LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x -e _init --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib -L$(GH_SDK) $(LIBS)
 
