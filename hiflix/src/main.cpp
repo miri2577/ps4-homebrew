@@ -32,8 +32,8 @@ using pk::approach;
 namespace {
 
 enum Screen { HOME, DETAIL, SERIES, PLAYER, SETTINGS };
-enum Tab { TAB_MOVIES, TAB_SERIES, TAB_COUNT };
-const char *TAB_NAMES[TAB_COUNT] = {"Filme", "Serien"};
+enum Tab { TAB_HOME, TAB_MOVIES, TAB_SERIES, TAB_COUNT };
+const char *TAB_NAMES[TAB_COUNT] = {"Start", "Filme", "Serien"};
 enum Sort { SORT_NEW, SORT_AZ, SORT_YEAR, SORT_RATING, SORT_COUNT };
 const char *SORT_NAMES[SORT_COUNT] = {"Neu hinzugefügt", "A-Z", "Jahr", "Bewertung"};
 
@@ -64,15 +64,33 @@ struct App {
     pk::Input input;
     double t = 0, dt = 0;
     Screen screen = HOME;
-    Tab tab = TAB_MOVIES;
+    Tab tab = TAB_HOME;
     Sort sort = SORT_NEW;
     std::string filter;  // Suche
     bool coverflow = false;
 
     // Startseite
-    int focus[TAB_COUNT] = {0, 0};
-    float scroll[TAB_COUNT] = {0, 0};  // Raster: Zeile (gleitend)
-    float flow[TAB_COUNT] = {0, 0};    // Coverflow: Position (gleitend)
+    int focus[TAB_COUNT] = {};
+    float scroll[TAB_COUNT] = {};  // Raster: Zeile (gleitend)
+    float flow[TAB_COUNT] = {};    // Coverflow: Position (gleitend)
+
+    // Startseite: Reihen
+    struct StartEntry {
+        const Item *item = nullptr;
+        std::string video;  // gesetzt = Weiterschauen
+        std::string key;    // Pfad + Video: Auswahl über Neuaufbau hinweg merken
+    };
+    struct StartRow {
+        std::string title;
+        bool wide = false;  // Querformat-Karten
+        std::vector<StartEntry> e;
+        int focus = 0;
+        float scroll = 0;
+    };
+    std::vector<StartRow> rows;
+    std::string rows_key;
+    int row_focus = 0;
+    float rows_scroll = 0;
     float tab_x = 0;                   // Unterstreichung
     std::vector<int> visible;          // Indizes in movies/series nach Filter+Sortierung
     std::string visible_key;
@@ -134,7 +152,7 @@ void hints(const std::vector<std::pair<std::string, std::string>> &items) {
 
 // --- Hilfen ---------------------------------------------------------------------------
 
-std::vector<Item> &list(App &a) { return a.tab == TAB_MOVIES ? a.lib.movies : a.lib.series; }
+std::vector<Item> &list(App &a) { return a.tab == TAB_SERIES ? a.lib.series : a.lib.movies; }
 
 void show_toast(App &a, const std::string &text, double secs = 3.5) {
     a.toast = text;
@@ -295,9 +313,11 @@ void draw_tabs(App &a) {
     a.tab_x = approach(a.tab_x, target_x, a.dt, 16);
     gfx::rounded_rect(a.tab_x, 114, target_w, 4, 2, theme::TEXT);
     // Kontext rechts: Anzahl, Sortierung, Suche, Uhr
-    std::string ctx = std::to_string(a.visible.size()) + (a.tab == TAB_MOVIES ? " Filme" : " Serien");
-    if (!a.filter.empty()) ctx = "Suche \"" + a.filter + "\":  " + ctx;
-    ctx += "   ·   " + std::string(SORT_NAMES[a.sort]);
+    std::string ctx = a.tab == TAB_HOME ? std::to_string(a.lib.movies.size()) + " Filme  ·  " +
+                                              std::to_string(a.lib.series.size()) + " Serien"
+                                        : std::to_string(a.visible.size()) + (a.tab == TAB_MOVIES ? " Filme" : " Serien");
+    if (!a.filter.empty() && a.tab != TAB_HOME) ctx = "Suche \"" + a.filter + "\":  " + ctx;
+    if (a.tab != TAB_HOME) ctx += "   ·   " + std::string(SORT_NAMES[a.sort]);
     if (a.lib.scanning) ctx = "Aktualisiere …   ·   " + ctx;
     time_t now = (time_t)pk::unix_time();
     struct tm lt;
@@ -1316,6 +1336,214 @@ void open_item(App &a, const Item &it) {
     }
 }
 
+// --- Startseite: Banner und Reihen ------------------------------------------------------
+
+// Folgenbezeichnung aus dem Dateipfad ("S2 · Folge 5")
+std::string episode_hint(const std::string &video) {
+    size_t slash = video.rfind('/');
+    std::string file = video.substr(slash + 1);
+    std::string dir = slash == std::string::npos ? "" : video.substr(0, slash);
+    std::string season_dir = dir.substr(dir.rfind('/') + 1);
+    int sn = titles::season(season_dir);
+    if (sn < 0) sn = titles::season(file);
+    int ep = titles::episode(file);
+    std::string out;
+    if (sn >= 0) out = "S" + std::to_string(sn);
+    if (ep >= 0) out += (out.empty() ? "" : " · ") + std::string("Folge ") + std::to_string(ep);
+    if (out.empty()) {
+        size_t dot = file.rfind('.');
+        out = dot == std::string::npos ? file : file.substr(0, dot);
+    }
+    return out;
+}
+
+void build_rows(App &a) {
+    std::string key = std::to_string(a.lib.movies.size()) + "|" + std::to_string(a.lib.series.size()) + "|" +
+                      std::to_string((uintptr_t)a.lib.movies.data()) + "|" + std::to_string((uintptr_t)a.lib.series.data()) +
+                      "|" + std::to_string(a.lib.progress.size());
+    int with_meta = 0;
+    for (auto &m : a.lib.movies) with_meta += m.meta;
+    for (auto &m : a.lib.series) with_meta += m.meta;
+    key += "|" + std::to_string(with_meta);
+    if (key == a.rows_key) return;
+    // Auswahl merken (Reihentitel + Pfad)
+    std::string keep_row, keep_path;
+    if (a.row_focus < (int)a.rows.size()) {
+        auto &r = a.rows[a.row_focus];
+        keep_row = r.title;
+        if (r.focus < (int)r.e.size()) keep_path = r.e[r.focus].key;  // Zeiger können veraltet sein
+    }
+    a.rows_key = key;
+    a.rows.clear();
+    using Row = App::StartRow;
+    auto add = [&](Row r) {
+        for (auto &e : r.e) e.key = e.item->path + "|" + e.video;
+        if (!r.e.empty()) a.rows.push_back(std::move(r));
+    };
+    Row cont{"Weiterschauen", true, {}};
+    for (auto &cw : a.lib.continue_watching(20)) cont.e.push_back({cw.second, cw.first});
+    add(std::move(cont));
+    auto top = [&](const std::vector<Item> &src, std::function<bool(const Item &, const Item &)> less,
+                   std::function<bool(const Item &)> keep, size_t n) {
+        std::vector<const Item *> v;
+        for (auto &i : src)
+            if (keep(i)) v.push_back(&i);
+        std::stable_sort(v.begin(), v.end(), [&](const Item *x, const Item *y) { return less(*x, *y); });
+        if (v.size() > n) v.resize(n);
+        return v;
+    };
+    auto newest = [](const Item &x, const Item &y) { return x.modified > y.modified; };
+    auto best = [](const Item &x, const Item &y) { return x.rating > y.rating; };
+    auto any = [](const Item &) { return true; };
+    Row nm{"Neu hinzugefügt", false, {}};
+    for (auto *i : top(a.lib.movies, newest, any, 20)) nm.e.push_back({i, ""});
+    add(std::move(nm));
+    Row ns{"Serien – zuletzt geändert", false, {}};
+    for (auto *i : top(a.lib.series, newest, any, 20)) ns.e.push_back({i, ""});
+    add(std::move(ns));
+    Row bm{"Am besten bewertet", false, {}};
+    for (auto *i : top(a.lib.movies, best, [](const Item &i) { return i.rating >= 7; }, 20)) bm.e.push_back({i, ""});
+    add(std::move(bm));
+    static const char *GENRES[] = {"Komödie", "Action", "Krimi", "Thriller", "Science Fiction", "Animation",
+                                   "Familie", "Horror", "Abenteuer", "Drama", "Dokumentarfilm"};
+    int genre_rows = 0;
+    for (const char *g : GENRES) {
+        if (genre_rows >= 7) break;
+        Row gr{g, false, {}};
+        std::vector<const Item *> v;
+        for (auto *list : {&a.lib.movies, &a.lib.series})
+            for (auto &i : *list)
+                if (i.genres.find(g) != std::string::npos) v.push_back(&i);
+        if (v.size() < 6) continue;
+        std::stable_sort(v.begin(), v.end(), [](const Item *x, const Item *y) { return x->rating > y->rating; });
+        if (v.size() > 20) v.resize(20);
+        for (auto *i : v) gr.e.push_back({i, ""});
+        add(std::move(gr));
+        genre_rows++;
+    }
+    a.row_focus = 0;
+    for (int r = 0; r < (int)a.rows.size(); r++)
+        if (a.rows[r].title == keep_row) {
+            a.row_focus = r;
+            for (int i = 0; i < (int)a.rows[r].e.size(); i++)
+                if (a.rows[r].e[i].key == keep_path) a.rows[r].focus = i;
+        }
+    a.rows_scroll = (float)a.row_focus;
+}
+
+const App::StartEntry *start_focused(App &a) {
+    if (a.rows.empty()) return nullptr;
+    auto &r = a.rows[std::min(a.row_focus, (int)a.rows.size() - 1)];
+    if (r.e.empty()) return nullptr;
+    return &r.e[std::min(r.focus, (int)r.e.size() - 1)];
+}
+
+void draw_start(App &a) {
+    build_rows(a);
+    auto &f = theme::fonts();
+    const App::StartEntry *fe = start_focused(a);
+    const Item *fi = fe ? fe->item : nullptr;
+    draw_backdrop(a, fi ? images::tmdb(fi->backdrop, "w1280") : "", 1.0f);
+    // Banner: Titel, Infos, Inhalt
+    if (fi) {
+        const float x = 120, w = 1100;
+        float y = 170;
+        auto tl = font::wrap(f.bold, 64, fi->title(), w, 2);
+        for (auto &l : tl) {
+            font::draw(f.bold, 64, l, x, y, theme::TEXT);
+            y += 76;
+        }
+        std::string m = meta_line(*fi);
+        if (fi->series) m = "Serie" + (m.empty() ? "" : "   ·   " + m);
+        if (!m.empty()) {
+            font::draw(f.regular, 28, m, x, y + 4, theme::TEXT_DIM);
+            y += 50;
+        }
+        if (!fe->video.empty()) {
+            const Progress *p = a.lib.progress_for(fe->video);
+            std::string t = fi->series ? "Weiter mit " + episode_hint(fe->video) : "Weiterschauen";
+            if (p) t += "  ·  noch " + titles::duration_text(p->dur - p->pos);
+            font::draw(f.bold, 28, t, x, y + 4, theme::ACCENT);
+            y += 50;
+        }
+        if (!fi->overview.empty()) font::draw_wrapped(f.regular, 27, fi->overview, x, y + 6, w, theme::TEXT, 3);
+    }
+    // Reihen: die gewählte steht immer an derselben Stelle
+    const float base_y = 610, step = 360, x0 = 120;
+    a.rows_scroll = approach(a.rows_scroll, (float)a.row_focus, a.dt, 12);
+    gfx::clip_push(0, base_y - 60, pk::SCREEN_W, pk::SCREEN_H - base_y + 60);
+    for (int r = 0; r < (int)a.rows.size(); r++) {
+        float ry = base_y + (r - a.rows_scroll) * step;
+        if (ry < base_y - step || ry > pk::SCREEN_H) continue;
+        App::StartRow &row = a.rows[r];
+        bool row_on = r == a.row_focus;
+        float row_alpha = ry < base_y - 10 ? std::max(0.0f, 1 - (base_y - ry) / 200) : 1.0f;
+        font::draw(f.bold, 30, row.title, x0, ry - 50, theme::TEXT.with_alpha((row_on ? 1.0f : 0.7f) * row_alpha));
+        const float cw = row.wide ? 400 : 190, ch = row.wide ? 225 : 285, gap = row.wide ? 28 : 24;
+        int vis = (int)((pk::SCREEN_W - x0) / (cw + gap));
+        float target = std::max(0, std::min(row.focus - 2, (int)row.e.size() - vis + 1));
+        row.scroll = approach(row.scroll, std::max(0.0f, target), a.dt, 14);
+        for (int i = 0; i < (int)row.e.size(); i++) {
+            float x = x0 + (i - row.scroll) * (cw + gap);
+            if (x > pk::SCREEN_W || x + cw < -40) continue;
+            const App::StartEntry &e = row.e[i];
+            bool on = row_on && i == row.focus && !a.menu.open && !a.dialog.open;
+            float s = on ? 1.07f : 1.0f;
+            float w = cw * s, h = ch * s, px = x - (w - cw) / 2, py = ry - (h - ch) / 2;
+            if (on) gfx::rounded_rect(px + 6, py + 12, w, h, 10, rgb(0, 0.45f));
+            if (row.wide) {
+                const images::Image *img = e.item->backdrop.empty()
+                                               ? nullptr
+                                               : images::get(images::tmdb(e.item->backdrop, "w780"), 780, ry < pk::SCREEN_H);
+                gfx::rounded_rect(px, py, w, h, 10, rgb(0x16336a, 0.95f * row_alpha));
+                if (img) {
+                    gfx::clip_push(px, py, w, h);
+                    gfx::image_cover(img->tex, px, py, w, h, img->alpha(a.t) * row_alpha);
+                    gfx::clip_pop();
+                }
+                gfx::vfade(px, py + h * 0.45f, w, h * 0.55f, rgb(0), 0, 0.8f * row_alpha);
+                std::string t = e.item->title();
+                font::draw(f.bold, 26, font::ellipsize(f.bold, 26, t, w - 32), px + 16, py + h - 78, theme::TEXT.with_alpha(row_alpha));
+                std::string sub = e.item->series ? episode_hint(e.video) : e.item->year;
+                font::draw(f.regular, 22, sub, px + 16, py + h - 44, theme::TEXT_DIM.with_alpha(row_alpha));
+                if (const Progress *p = a.lib.progress_for(e.video)) progress_bar(px + 16, py + h - 14, w - 32, p->fraction(), row_alpha);
+            } else {
+                draw_poster(*e.item, px, py, w, h, (on ? 1.0f : 0.88f) * row_alpha, ry < pk::SCREEN_H);
+            }
+            if (on) theme::focus_frame(px, py, w, h, row.wide ? 10 : 6, a.t);
+        }
+    }
+    gfx::clip_pop();
+    // Unten abdunkeln, damit die Tastenhinweise lesbar bleiben
+    gfx::vfade(0, pk::SCREEN_H - 190, pk::SCREEN_W, 190, rgb(0x041838), 0, 0.97f);
+}
+
+void start_input(App &a) {
+    pk::Input &in = a.input;
+    if (a.rows.empty()) return;
+    int nr = (int)a.rows.size();
+    if (in.repeat(pk::BTN_UP) && a.row_focus > 0) a.row_focus--;
+    if (in.repeat(pk::BTN_DOWN) && a.row_focus < nr - 1) a.row_focus++;
+    App::StartRow &row = a.rows[a.row_focus];
+    int n = (int)row.e.size();
+    if (in.repeat(pk::BTN_LEFT) && row.focus > 0) row.focus--;
+    if (in.repeat(pk::BTN_RIGHT) && row.focus < n - 1) row.focus++;
+    const App::StartEntry *fe = start_focused(a);
+    if (!fe) return;
+    if (in.pressed(pk::BTN_CROSS)) {
+        if (!fe->video.empty()) {
+            const Progress *p = a.lib.progress_for(fe->video);
+            std::string sub = fe->item->series ? episode_hint(fe->video) : fe->item->year;
+            a.current = *fe->item;
+            start_playback(a, fe->video, fe->item->title(), sub, p ? p->pos : 0, HOME);
+            a.next_episode = -1;
+        } else {
+            open_item(a, *fe->item);
+        }
+    }
+    if (in.pressed(pk::BTN_TRIANGLE)) open_item(a, *fe->item);
+}
+
 void home_input(App &a) {
     pk::Input &in = a.input;
     const int n = (int)a.visible.size();
@@ -1326,7 +1554,15 @@ void home_input(App &a) {
         rebuild_visible(a);
         return;
     }
-    if (n > 0) {
+    const bool home = a.tab == TAB_HOME;
+    if (home) {
+        start_input(a);
+        if (in.pressed(pk::BTN_SQUARE)) {  // Suche gilt für Filme
+            a.tab = TAB_MOVIES;
+            a.visible_key.clear();
+        }
+    }
+    if (n > 0 && !home) {
         if (a.coverflow) {
             if (in.repeat(pk::BTN_LEFT) && fc > 0) fc--;
             if (in.repeat(pk::BTN_RIGHT) && fc < n - 1) fc++;
@@ -1343,7 +1579,7 @@ void home_input(App &a) {
             return;
         }
     }
-    if (in.pressed(pk::BTN_TRIANGLE)) {
+    if (in.pressed(pk::BTN_TRIANGLE) && !home) {
         a.coverflow = !a.coverflow;
         a.flow[a.tab] = (float)fc;
         a.lib.cfg.coverflow = a.coverflow;
@@ -1392,6 +1628,15 @@ void draw_home(App &a) {
                               "Melde dich mit deinen HiDrive-Zugangsdaten an. Filme und Serien werden aus "
                               "/Pigflix/Filme und /Pigflix/Serien gelesen.");
         hints({{"x", "Anmelden"}});
+        return;
+    }
+    if (a.tab == TAB_HOME && !(a.lib.movies.empty() && a.lib.series.empty())) {
+        draw_start(a);
+        draw_tabs(a);
+        const App::StartEntry *fe = start_focused(a);
+        if (fe && !fe->video.empty())
+            hints({{"x", "Weiterschauen"}, {"t", "Details"}, {"s", "Suchen"}, {"opt", "Optionen"}});
+        else hints({{"x", "Öffnen"}, {"s", "Suchen"}, {"opt", "Optionen"}});
         return;
     }
     if (a.visible.empty()) {
