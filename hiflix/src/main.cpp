@@ -31,7 +31,7 @@ using pk::approach;
 
 namespace {
 
-enum Screen { HOME, DETAIL, SERIES, PLAYER, SETTINGS };
+enum Screen { HOME, DETAIL, SERIES, PLAYER, SETTINGS, PERSON };
 enum Tab { TAB_HOME, TAB_MOVIES, TAB_SERIES, TAB_COUNT };
 const char *TAB_NAMES[TAB_COUNT] = {"Start", "Filme", "Serien"};
 enum Sort { SORT_NEW, SORT_AZ, SORT_YEAR, SORT_RATING, SORT_COUNT };
@@ -100,6 +100,20 @@ struct App {
     // Details
     Item current;
     int detail_focus = 0;
+    bool in_cast = false;  // Detailseite: Fokus in der Besetzung
+    bool cast_shown = false;
+    int cast_focus = 0;
+    float cast_scroll = 0;
+
+    // Personenseite
+    struct {
+        int id = 0;
+        PersonInfo info;
+        bool loading = false, ok = false;
+        std::vector<Item> items;  // Titel aus der eigenen Bibliothek
+        int focus = 0;
+        float scroll = 0;
+    } person;
     Details det;          // Zusatzinfos von TMDB
     bool det_ok = false;
     std::string det_for;  // Pfad, zu dem det gehört
@@ -592,35 +606,192 @@ void tag_pills(const std::string &tags, float x, float y) {
 }
 
 // Besetzung als Reihe kleiner Porträts
+// Schrift hat keine Zeichen für CJK, Arabisch, Hebräisch usw. (wird zu "???")
+bool drawable(const std::string &s) {
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i];
+        uint32_t cp = c;
+        int len = 1;
+        if (c >= 0xF0) cp = c & 7, len = 4;
+        else if (c >= 0xE0) cp = c & 15, len = 3;
+        else if (c >= 0xC0) cp = c & 31, len = 2;
+        for (int k = 1; k < len && i + k < s.size(); k++) cp = (cp << 6) | (s[i + k] & 63);
+        if ((cp >= 0x0590 && cp < 0x1E00) || cp >= 0x2E80) return false;
+        i += len;
+    }
+    return true;
+}
+
 void cast_row(App &a, float x, float y, float max_w) {
     if (a.det.cast.empty()) return;
     auto &f = theme::fonts();
-    font::draw(f.bold, 26, "Besetzung", x, y, theme::TEXT);
+    font::draw(f.bold, 26, "Besetzung", x, y, a.in_cast ? theme::TEXT : theme::TEXT_DIM);
     y += 46;
     const float cw = 112, ch = 154, gap = 24;
-    float cx = x;
-    for (auto &m : a.det.cast) {
-        if (cx + cw > x + max_w) break;
+    const int n = (int)a.det.cast.size(), vis = (int)((max_w + gap) / (cw + gap));
+    a.cast_focus = std::min(a.cast_focus, n - 1);
+    float target = std::max(0, std::min(a.cast_focus - vis + 2, n - vis));
+    a.cast_scroll = approach(a.cast_scroll, target, a.dt, 14);
+    gfx::clip_push(x - 20, y - 20, max_w + 40, ch + 100);
+    for (int i = 0; i < n; i++) {
+        const CastMember &m = a.det.cast[i];
+        float cx = x + (i - a.cast_scroll) * (cw + gap);
+        if (cx + cw < x - 20 || cx > x + max_w + 20) continue;
+        bool on = a.in_cast && i == a.cast_focus && !a.fix.open;
         const images::Image *img = m.photo.empty() ? nullptr : images::get(images::tmdb(m.photo, "w185"), 185, false);
         float ia = img ? img->alpha(a.t) : 0;
         gfx::rounded_rect(cx, y, cw, ch, 10, rgb(0x16336a, 0.9f));
         if (ia < 1) {
             std::string ini;
-            for (size_t i = 0; i < m.name.size(); i++)
-                if (i == 0 || m.name[i - 1] == ' ') ini += m.name[i];
+            for (size_t k = 0; k < m.name.size(); k++)
+                if (k == 0 || m.name[k - 1] == ' ') ini += m.name[k];
             font::draw(f.bold, 40, ini.substr(0, 2), cx + cw / 2, y + ch / 2 - 26, theme::TEXT_FAINT, font::CENTER);
         }
         if (img) {
             gfx::clip_push(cx, y, cw, ch);
-            gfx::image_cover(img->tex, cx, y, cw, ch, ia);
+            gfx::image_cover(img->tex, cx, y, cw, ch, ia * (a.in_cast && !on ? 0.75f : 1.0f));
             gfx::clip_pop();
         }
-        font::draw(f.bold, 20, font::ellipsize(f.bold, 20, m.name, cw + 16), cx + cw / 2, y + ch + 10, theme::TEXT,
-                   font::CENTER);
+        if (on) theme::focus_frame(cx, y, cw, ch, 10, a.t);
+        if (drawable(m.name))
+            font::draw(f.bold, 20, font::ellipsize(f.bold, 20, m.name, cw + 16), cx + cw / 2, y + ch + 10,
+                       on ? theme::TEXT : theme::TEXT_DIM, font::CENTER);
         font::draw(f.regular, 18, font::ellipsize(f.regular, 18, m.role, cw + 16), cx + cw / 2, y + ch + 38,
                    theme::TEXT_FAINT, font::CENTER);
-        cx += cw + gap;
     }
+    gfx::clip_pop();
+}
+
+std::string date_text(const std::string &iso);
+void open_item(App &a, const Item &it);
+
+// --- Personenseite ----------------------------------------------------------------------
+
+void open_person(App &a, const CastMember &m) {
+    if (m.id <= 0) {
+        show_toast(a, "Keine Angaben zu " + m.name);
+        return;
+    }
+    a.person = {};
+    a.person.id = m.id;
+    a.person.info.name = m.name;
+    a.person.info.photo = m.photo;
+    a.person.loading = true;
+    a.screen = PERSON;
+    int id = m.id;
+    a.lib.person(id, [&a, id](const PersonInfo &p, bool ok) {
+        if (a.person.id != id) return;
+        a.person.loading = false;
+        a.person.ok = ok;
+        if (!ok) return;
+        a.person.info = p;
+        // Titel aus der eigenen Bibliothek, neueste zuerst, ohne Doppelte
+        std::vector<Item> found;
+        for (auto &c : p.credits)
+            for (auto *list : {&a.lib.movies, &a.lib.series})
+                for (auto &i : *list)
+                    if (i.tmdb_id == c.second && i.series == c.first &&
+                        std::none_of(found.begin(), found.end(), [&](const Item &x) { return x.path == i.path; }))
+                        found.push_back(i);
+        std::stable_sort(found.begin(), found.end(), [](const Item &x, const Item &y) { return x.year > y.year; });
+        a.person.items = std::move(found);
+    });
+}
+
+int age_years(const std::string &from, const std::string &to) {
+    if (from.size() < 10) return -1;
+    std::string t = to;
+    if (t.size() < 10) {
+        time_t now = time(nullptr);
+        char buf[16];
+        strftime(buf, sizeof buf, "%Y-%m-%d", localtime(&now));
+        t = buf;
+    }
+    int y = atoi(t.c_str()) - atoi(from.c_str());
+    if (t.substr(5, 5) < from.substr(5, 5)) y--;
+    return y;
+}
+
+void draw_person(App &a) {
+    auto &f = theme::fonts();
+    const PersonInfo &p = a.person.info;
+    gfx::rect(0, 0, pk::SCREEN_W, pk::SCREEN_H, rgb(0x061634));
+    // Hintergrund: Bild des gewählten Titels, stark abgedunkelt
+    if (!a.person.items.empty())
+        draw_backdrop(a, images::tmdb(a.person.items[std::min(a.person.focus, (int)a.person.items.size() - 1)].backdrop, "w1280"),
+                      0.55f);
+    const float px = 120, py = 110, pw = 300, ph = 450;
+    gfx::rounded_rect(px + 8, py + 14, pw, ph, 14, rgb(0, 0.5f));
+    gfx::rounded_rect(px, py, pw, ph, 14, rgb(0x16336a));
+    const images::Image *img = p.photo.empty() ? nullptr : images::get(images::tmdb(p.photo, "h632"), 632, true);
+    if (img) {
+        gfx::clip_push(px, py, pw, ph);
+        gfx::image_cover(img->tex, px, py, pw, ph, img->alpha(a.t));
+        gfx::clip_pop();
+    }
+    const float x = px + pw + 60, w = pk::SCREEN_W - x - 120;
+    float y = py + 4;
+    font::draw(f.bold, 60, font::ellipsize(f.bold, 60, p.name, w), x, y, theme::TEXT);
+    y += 82;
+    std::string line = p.known_for;
+    if (p.birthday.size() >= 10) {
+        line += (line.empty() ? "" : "   ·   ") + std::string("geboren ") + date_text(p.birthday);
+        if (p.deathday.empty()) {
+            int age = age_years(p.birthday, "");
+            if (age > 0) line += " (" + std::to_string(age) + ")";
+        }
+    }
+    if (!p.place.empty()) line += " in " + p.place;
+    if (p.deathday.size() >= 10) {
+        line += "   ·   gestorben " + date_text(p.deathday);
+        int age = age_years(p.birthday, p.deathday);
+        if (age > 0) line += " (" + std::to_string(age) + ")";
+    }
+    if (!line.empty()) {
+        font::draw(f.regular, 26, font::ellipsize(f.regular, 26, line, w), x, y, theme::TEXT_DIM);
+        y += 54;
+    }
+    if (a.person.loading) theme::spinner(x + 30, y + 40, 22, a.t, theme::TEXT);
+    else if (!a.person.ok) font::draw(f.regular, 26, "TMDB nicht erreichbar.", x, y, theme::TEXT_DIM);
+    else if (!p.bio.empty()) font::draw_wrapped(f.regular, 25, p.bio, x, y, w, theme::TEXT, 10);
+    else font::draw(f.regular, 26, "Keine Biografie vorhanden.", x, y, theme::TEXT_FAINT);
+
+    // Titel aus der Bibliothek
+    const float ry = 680;
+    const int n = (int)a.person.items.size();
+    std::string head = "In deiner Bibliothek";
+    if (n > 0) head += "  ·  " + std::to_string(n);
+    font::draw(f.bold, 30, head, px, ry - 52, theme::TEXT);
+    if (!a.person.loading && n == 0)
+        font::draw(f.regular, 26, "Keine weiteren Titel mit dieser Person gefunden.", px, ry + 10, theme::TEXT_DIM);
+    const float cw = 190, ch = 285, gap = 24;
+    int vis = (int)((pk::SCREEN_W - px) / (cw + gap));
+    float target = std::max(0, std::min(a.person.focus - 2, n - vis + 1));
+    a.person.scroll = approach(a.person.scroll, std::max(0.0f, target), a.dt, 14);
+    for (int i = 0; i < n; i++) {
+        float cx = px + (i - a.person.scroll) * (cw + gap);
+        if (cx > pk::SCREEN_W || cx + cw < -40) continue;
+        bool on = i == a.person.focus;
+        float s = on ? 1.07f : 1.0f;
+        float w2 = cw * s, h2 = ch * s, x2 = cx - (w2 - cw) / 2, y2 = ry - (h2 - ch) / 2;
+        if (on) gfx::rounded_rect(x2 + 6, y2 + 12, w2, h2, 10, rgb(0, 0.45f));
+        draw_poster(a.person.items[i], x2, y2, w2, h2, on ? 1.0f : 0.85f, true);
+        if (on) theme::focus_frame(x2, y2, w2, h2, 6, a.t);
+    }
+    if (n > 0) hints({{"x", "Öffnen"}, {"o", "Zurück"}});
+    else hints({{"o", "Zurück"}});
+}
+
+void person_input(App &a) {
+    pk::Input &in = a.input;
+    if (in.pressed(pk::BTN_CIRCLE)) {
+        a.screen = a.current.series ? SERIES : DETAIL;
+        return;
+    }
+    int n = (int)a.person.items.size();
+    if (in.repeat(pk::BTN_LEFT) && a.person.focus > 0) a.person.focus--;
+    if (in.repeat(pk::BTN_RIGHT) && a.person.focus < n - 1) a.person.focus++;
+    if (in.pressed(pk::BTN_CROSS) && n > 0) open_item(a, a.person.items[a.person.focus]);
 }
 
 void draw_detail(App &a) {
@@ -640,7 +811,7 @@ void draw_detail(App &a) {
         font::draw(f.bold, 66, l, x, y, theme::TEXT);
         y += 80;
     }
-    if (!a.det.original_title.empty()) {
+    if (!a.det.original_title.empty() && drawable(a.det.original_title)) {
         font::draw(f.regular, 26, "Originaltitel: " + a.det.original_title, x, y - 4, theme::TEXT_FAINT);
         y += 40;
     }
@@ -661,7 +832,10 @@ void draw_detail(App &a) {
         font::draw(f.bold, 28, "„" + a.det.tagline + "“", x, y + 4, theme::TEXT);
         y += 50;
     }
-    if (!it.overview.empty()) y += 6 + font::draw_wrapped(f.regular, 28, it.overview, x, y + 6, w, theme::TEXT, 4) + 14;
+    // Platz für Schaltflächen und Besetzung lassen
+    int ov_lines = std::max(2, std::min(4, (int)((600 - 60 - y) / 38)));
+    if (!it.overview.empty())
+        y += 6 + font::draw_wrapped(f.regular, 28, it.overview, x, y + 6, w, theme::TEXT, ov_lines) + 14;
     else if (!it.meta) y += 20;
     if (!a.det.director.empty()) {
         font::draw(f.regular, 26, "Regie: " + a.det.director, x, y, theme::TEXT_DIM);
@@ -674,7 +848,7 @@ void draw_detail(App &a) {
     for (int i = 0; i < (int)buttons.size(); i++) {
         bool primary = i == 0;
         float bw = font::width(f.bold, 28, buttons[i].label) + 72;
-        bool on = i == a.detail_focus && !a.fix.open;
+        bool on = i == a.detail_focus && !a.fix.open && !a.in_cast;
         gfx::rounded_rect(bx, by, bw, 70, 35,
                           on ? rgb(0xffffff, 0.96f) : primary ? rgb(0x3d9bff, 0.85f) : rgb(0xffffff, 0.14f));
         font::draw(f.bold, 28, buttons[i].label, bx + bw / 2, by + 18, on ? rgb(0x0a2a60) : theme::TEXT, font::CENTER);
@@ -686,8 +860,10 @@ void draw_detail(App &a) {
         progress_bar(x, by + 86, 420, p->fraction(), 1);
         font::draw(f.regular, 22, "noch " + titles::duration_text(p->dur - p->pos), x + 436, by + 76, theme::TEXT_DIM);
     }
-    cast_row(a, x, std::max(by + 110, 724.0f), pk::SCREEN_W - 2 * x);
-    hints({{"x", "Auswählen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
+    a.cast_shown = !a.det.cast.empty() && by + 110 + 46 + 154 + 60 <= 1000;
+    if (a.cast_shown) cast_row(a, x, std::max(by + 110, 724.0f), pk::SCREEN_W - 2 * x);
+    if (a.in_cast) hints({{"x", "Person anzeigen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
+    else hints({{"x", "Auswählen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
 }
 
 // --- Serie: Staffeln und Folgen -------------------------------------------------------
@@ -1327,6 +1503,9 @@ bool fix_input(App &a) {
 void open_item(App &a, const Item &it) {
     a.current = it;
     a.detail_focus = 0;
+    a.in_cast = false;
+    a.cast_focus = 0;
+    a.cast_scroll = 0;
     request_details(a);
     if (it.series) {
         a.screen = SERIES;
@@ -1740,6 +1919,7 @@ void draw(App &a) {
     case SERIES: draw_series(a); break;
     case PLAYER: draw_player(a); break;
     case SETTINGS: draw_settings(a); break;
+    case PERSON: draw_person(a); break;
     }
     if (a.fix.open) draw_fix(a);
     if (a.menu.open) draw_menu(a);
@@ -1783,12 +1963,27 @@ bool handle_input(App &a) {
         home_input(a);
         break;
     case DETAIL: {
+        if (in.pressed(pk::BTN_OPTIONS)) {
+            open_fix(a);
+            break;
+        }
+        if (in.pressed(pk::BTN_CIRCLE)) {
+            a.screen = HOME;
+            break;
+        }
+        if (a.in_cast) {
+            int n = (int)a.det.cast.size();
+            if (in.repeat(pk::BTN_LEFT) && a.cast_focus > 0) a.cast_focus--;
+            if (in.repeat(pk::BTN_RIGHT) && a.cast_focus < n - 1) a.cast_focus++;
+            if (in.pressed(pk::BTN_UP) || n == 0) a.in_cast = false;
+            else if (in.pressed(pk::BTN_CROSS)) open_person(a, a.det.cast[a.cast_focus]);
+            break;
+        }
         auto b = movie_buttons(a);
         if (in.repeat(pk::BTN_LEFT) && a.detail_focus > 0) a.detail_focus--;
         if (in.repeat(pk::BTN_RIGHT) && a.detail_focus < (int)b.size() - 1) a.detail_focus++;
+        if (in.pressed(pk::BTN_DOWN) && a.cast_shown) a.in_cast = true;
         if (in.pressed(pk::BTN_CROSS)) b[std::min(a.detail_focus, (int)b.size() - 1)].action();
-        if (in.pressed(pk::BTN_OPTIONS)) open_fix(a);
-        if (in.pressed(pk::BTN_CIRCLE)) a.screen = HOME;
         break;
     }
     case SERIES: {
@@ -1837,6 +2032,7 @@ bool handle_input(App &a) {
     }
     case PLAYER: player_input(a); break;
     case SETTINGS: settings_input(a); break;
+    case PERSON: person_input(a); break;
     }
     return (int)a.screen >= 0;
 }

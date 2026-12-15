@@ -809,6 +809,7 @@ json::Value details_to_json(const Details &d) {
         x.set("n", json::Value::string(m.name));
         x.set("r", json::Value::string(m.role));
         x.set("p", json::Value::string(m.photo));
+        x.set("i", json::Value::number(m.id));
         c.push(std::move(x));
     }
     v.set("cast", std::move(c));
@@ -826,7 +827,7 @@ Details details_from_json(const json::Value &v) {
     d.runtime = (int)v["runtime"].integer();
     d.seasons = (int)v["seasons"].integer();
     d.episodes = (int)v["episodes"].integer();
-    for (auto &x : v["cast"].arr) d.cast.push_back({x["n"].str(), x["r"].str(), x["p"].str()});
+    for (auto &x : v["cast"].arr) d.cast.push_back({x["n"].str(), x["r"].str(), x["p"].str(), (int)x["i"].integer()});
     return d;
 }
 
@@ -861,7 +862,7 @@ Details parse_details(const json::Value &m, bool series) {
     }
     for (auto &c : m["credits"]["cast"].arr) {
         if (d.cast.size() >= 12) break;
-        d.cast.push_back({c["name"].str(), c["character"].str(), c["profile_path"].str()});
+        d.cast.push_back({c["name"].str(), c["character"].str(), c["profile_path"].str(), (int)c["id"].integer()});
     }
     return d;
 }
@@ -883,7 +884,9 @@ void Library::details(const Item &item, std::function<void(const Details &, bool
     const std::string file = pk::data_path("details/" + kind + "_" + std::to_string(item.tmdb_id) + ".json");
     std::string s;
     json::Value v;
-    if (pk::read_file(file, s) && json::parse(s, v) && pk::unix_time() - v["at"].integer() < 30 * 86400) {
+    // Älter als 30 Tage oder ohne Personen-IDs (vor 1.13): neu holen
+    if (pk::read_file(file, s) && json::parse(s, v) && pk::unix_time() - v["at"].integer() < 30 * 86400 &&
+        (v["cast"].arr.empty() || v["cast"].arr[0]["i"].integer() > 0)) {
         details_[key] = details_from_json(v);
         done(details_[key], true);
         return;
@@ -981,5 +984,35 @@ void Library::assign(const std::string &path, bool is_series, int tmdb_id, std::
             pk::log("Zuordnung: %s -> %d", copy.path.c_str(), tmdb_id);
             done("");
         });
+    });
+}
+
+void Library::person(int id, std::function<void(const PersonInfo &, bool)> done) {
+    Config c = cfg;
+    net::pool().post([c, id, done]() {
+        json::Value m;
+        PersonInfo p;
+        bool ok = tmdb_get(c.tmdb_key, "/person/" + std::to_string(id),
+                           "&language=" + c.lang + "&append_to_response=combined_credits", m);
+        if (ok) {
+            p.name = m["name"].str();
+            p.photo = m["profile_path"].str();
+            p.bio = m["biography"].str();
+            p.birthday = m["birthday"].str();
+            p.deathday = m["deathday"].str();
+            p.place = m["place_of_birth"].str();
+            std::string dep = m["known_for_department"].str();
+            p.known_for = dep == "Acting" ? "Schauspiel" : dep == "Directing" ? "Regie" : dep == "Writing" ? "Drehbuch" : dep;
+            for (const char *part : {"cast", "crew"})
+                for (auto &cr : m["combined_credits"][part].arr) {
+                    bool tv = cr["media_type"].str() == "tv";
+                    p.credits.push_back({tv, (int)cr["id"].integer()});
+                }
+            if (p.bio.empty()) {  // keine deutsche Biografie: englische
+                json::Value en;
+                if (tmdb_get(c.tmdb_key, "/person/" + std::to_string(id), "&language=en-US", en)) p.bio = en["biography"].str();
+            }
+        }
+        jobs::post_main([done, p, ok]() { done(p, ok); });
     });
 }

@@ -50,6 +50,13 @@ struct Episode {
 // Zusatzinfos von TMDB für die Detailseite (bei Bedarf geladen)
 struct CastMember {
     std::string name, role, photo;
+    int id = 0;  // TMDB-Person
+};
+
+// Person (Schauspieler/Regie) mit allen Titeln laut TMDB
+struct PersonInfo {
+    std::string name, photo, bio, birthday, deathday, place, known_for;
+    std::vector<std::pair<bool, int>> credits;  // (Serie?, TMDB-ID)
 };
 
 struct Details {
@@ -104,6 +111,8 @@ public:
 
     // Zusatzinfos (Speicher- und Plattencache). done kommt im Hauptthread.
     void details(const Item &item, std::function<void(const Details &, bool ok)> done);
+    // Person mit Lebenslauf und Filmografie
+    void person(int id, std::function<void(const PersonInfo &, bool ok)> done);
     // TMDB durchsuchen (Film oder Serie)
     void search(bool series, const std::string &query,
                 std::function<void(std::vector<SearchHit>, std::string err)> done);
