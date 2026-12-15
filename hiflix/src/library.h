@@ -113,6 +113,8 @@ public:
     void details(const Item &item, std::function<void(const Details &, bool ok)> done);
     // Person mit Lebenslauf und Filmografie
     void person(int id, std::function<void(const PersonInfo &, bool ok)> done);
+    // Empfehlungen und ähnliche Titel laut TMDB: (Serie?, TMDB-ID), beste zuerst
+    void related(const Item &item, std::function<void(std::vector<std::pair<bool, int>>)> done);
     // TMDB durchsuchen (Film oder Serie)
     void search(bool series, const std::string &query,
                 std::function<void(std::vector<SearchHit>, std::string err)> done);

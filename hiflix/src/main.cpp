@@ -101,7 +101,14 @@ struct App {
     Item current;
     int detail_focus = 0;
     bool in_cast = false;  // Detailseite: Fokus in der Besetzung
-    bool cast_shown = false;
+    bool cast_shown = false;  // untere Reihe hat Platz
+    int lower_tab = 0;        // Filmseite unten: 0 Besetzung, 1 Ähnliche Titel
+    int series_extra = 0;     // Serienseite: 0 Folgen, 1 Besetzung, 2 Ähnliche Titel
+    std::vector<Item> similar;
+    bool similar_loading = false;
+    int sim_focus = 0;
+    float sim_scroll = 0;
+    std::vector<Item> history;  // für ○: zurück zum vorigen Titel
     int cast_focus = 0;
     float cast_scroll = 0;
 
@@ -131,6 +138,7 @@ struct App {
     std::string seasons_error;
     int season_focus = 0, episode_focus = 0;
     float episode_scroll = 0;
+    float pill_scroll = 0;
     bool in_episodes = false;
 
     // Player
@@ -530,6 +538,56 @@ std::vector<Button> movie_buttons(App &a) {
 }
 
 // Zusatzinfos zum aktuellen Eintrag anfordern
+std::vector<std::string> split_genres(const std::string &g) {
+    std::vector<std::string> out;
+    size_t p = 0;
+    while (p < g.size()) {
+        size_t q = g.find(", ", p);
+        if (q == std::string::npos) q = g.size();
+        if (q > p) out.push_back(g.substr(p, q - p));
+        p = q + 2;
+    }
+    return out;
+}
+
+// TMDB-Empfehlungen auf die eigene Bibliothek abbilden, bei wenigen Treffern mit
+// Titeln gleicher Genres auffüllen
+std::vector<Item> match_related(App &a, const std::vector<std::pair<bool, int>> &ids) {
+    std::vector<Item> out;
+    auto have = [&](const Item &i) {
+        if (i.path == a.current.path) return true;
+        for (auto &o : out)
+            if (o.path == i.path) return true;
+        return false;
+    };
+    for (auto &id : ids) {
+        if (out.size() >= 20) break;
+        for (auto &i : id.first ? a.lib.series : a.lib.movies)
+            if (i.tmdb_id == id.second && !have(i)) out.push_back(i);
+    }
+    auto mine = split_genres(a.current.genres);
+    if (out.size() < 12 && !mine.empty()) {
+        std::vector<std::pair<int, const Item *>> cand;
+        for (auto &i : a.current.series ? a.lib.series : a.lib.movies) {
+            if (have(i)) continue;
+            int score = 0;
+            for (auto &g : split_genres(i.genres))
+                for (auto &m : mine)
+                    if (g == m) score++;
+            // mindestens die Hälfte der Genres gemeinsam
+            if (score * 2 >= (int)mine.size() && score > 0) cand.push_back({score, &i});
+        }
+        std::stable_sort(cand.begin(), cand.end(), [](auto &x, auto &y) {
+            return x.first != y.first ? x.first > y.first : x.second->rating > y.second->rating;
+        });
+        for (auto &c : cand) {
+            if (out.size() >= 16) break;
+            out.push_back(*c.second);
+        }
+    }
+    return out;
+}
+
 void request_details(App &a) {
     a.det = Details{};
     a.det_ok = false;
@@ -539,6 +597,15 @@ void request_details(App &a) {
         if (a.current.path != path) return;
         a.det = d;
         a.det_ok = ok;
+    });
+    a.similar.clear();
+    a.similar_loading = true;
+    a.sim_focus = 0;
+    a.sim_scroll = 0;
+    a.lib.related(a.current, [&a, path](std::vector<std::pair<bool, int>> ids) {
+        if (a.current.path != path) return;
+        a.similar_loading = false;
+        a.similar = match_related(a, ids);
     });
 }
 
@@ -622,11 +689,9 @@ bool drawable(const std::string &s) {
     return true;
 }
 
-void cast_row(App &a, float x, float y, float max_w) {
+void cast_row(App &a, float x, float y, float max_w, bool focus) {
     if (a.det.cast.empty()) return;
     auto &f = theme::fonts();
-    font::draw(f.bold, 26, "Besetzung", x, y, a.in_cast ? theme::TEXT : theme::TEXT_DIM);
-    y += 46;
     const float cw = 112, ch = 154, gap = 24;
     const int n = (int)a.det.cast.size(), vis = (int)((max_w + gap) / (cw + gap));
     a.cast_focus = std::min(a.cast_focus, n - 1);
@@ -637,7 +702,7 @@ void cast_row(App &a, float x, float y, float max_w) {
         const CastMember &m = a.det.cast[i];
         float cx = x + (i - a.cast_scroll) * (cw + gap);
         if (cx + cw < x - 20 || cx > x + max_w + 20) continue;
-        bool on = a.in_cast && i == a.cast_focus && !a.fix.open;
+        bool on = focus && i == a.cast_focus && !a.fix.open;
         const images::Image *img = m.photo.empty() ? nullptr : images::get(images::tmdb(m.photo, "w185"), 185, false);
         float ia = img ? img->alpha(a.t) : 0;
         gfx::rounded_rect(cx, y, cw, ch, 10, rgb(0x16336a, 0.9f));
@@ -649,7 +714,7 @@ void cast_row(App &a, float x, float y, float max_w) {
         }
         if (img) {
             gfx::clip_push(cx, y, cw, ch);
-            gfx::image_cover(img->tex, cx, y, cw, ch, ia * (a.in_cast && !on ? 0.75f : 1.0f));
+            gfx::image_cover(img->tex, cx, y, cw, ch, ia * (focus && !on ? 0.75f : 1.0f));
             gfx::clip_pop();
         }
         if (on) theme::focus_frame(cx, y, cw, ch, 10, a.t);
@@ -662,8 +727,63 @@ void cast_row(App &a, float x, float y, float max_w) {
     gfx::clip_pop();
 }
 
+// Ähnliche Titel als Posterreihe
+void similar_row(App &a, float x, float y, float max_w, float cw, bool focus) {
+    auto &f = theme::fonts();
+    const float ch = cw * 1.5f, gap = cw > 150 ? 24 : 20;
+    const int n = (int)a.similar.size();
+    if (n == 0) {
+        if (a.similar_loading) theme::spinner(x + 30, y + 40, 20, a.t, theme::TEXT);
+        else font::draw(f.regular, 26, "Keine ähnlichen Titel in deiner Bibliothek.", x, y + 20, theme::TEXT_DIM);
+        return;
+    }
+    a.sim_focus = std::min(a.sim_focus, n - 1);
+    const int vis = (int)((max_w + gap) / (cw + gap));
+    float target = std::max(0, std::min(a.sim_focus - vis + 2, n - vis));
+    a.sim_scroll = approach(a.sim_scroll, target, a.dt, 14);
+    gfx::clip_push(x - 20, y - 20, max_w + 40, ch + 40);
+    for (int i = 0; i < n; i++) {
+        float cx = x + (i - a.sim_scroll) * (cw + gap);
+        if (cx + cw < x - 20 || cx > x + max_w + 20) continue;
+        bool on = focus && i == a.sim_focus && !a.fix.open;
+        draw_poster(a.similar[i], cx, y, cw, ch, focus && !on ? 0.8f : 1.0f, true);
+        if (on) theme::focus_frame(cx, y, cw, ch, 6, a.t);
+    }
+    gfx::clip_pop();
+}
+
+// Reiter über der unteren Reihe der Filmseite
+void lower_tabs(App &a, float x, float y) {
+    auto &f = theme::fonts();
+    const char *names[2] = {"Besetzung", "Ähnliche Titel"};
+    float cx = x;
+    for (int i = 0; i < 2; i++) {
+        if (i == 0 && a.det.cast.empty()) continue;
+        bool on = a.lower_tab == i;
+        cx += font::draw(f.bold, 26, names[i], cx, y, on ? theme::TEXT : theme::TEXT_FAINT) + 36;
+    }
+    if (!a.det.cast.empty()) font::draw(f.regular, 20, "L1 / R1", cx, y + 5, theme::TEXT_FAINT);
+}
+
 std::string date_text(const std::string &iso);
 void open_item(App &a, const Item &it);
+
+// Titel aus Empfehlung/Person öffnen; ○ führt zurück
+void open_related(App &a, const Item &it) {
+    a.history.push_back(a.current);
+    if (a.history.size() > 20) a.history.erase(a.history.begin());
+    open_item(a, it);
+}
+
+void go_back(App &a) {
+    if (a.history.empty()) {
+        a.screen = HOME;
+        return;
+    }
+    Item prev = a.history.back();
+    a.history.pop_back();
+    open_item(a, prev);
+}
 
 // --- Personenseite ----------------------------------------------------------------------
 
@@ -791,7 +911,7 @@ void person_input(App &a) {
     int n = (int)a.person.items.size();
     if (in.repeat(pk::BTN_LEFT) && a.person.focus > 0) a.person.focus--;
     if (in.repeat(pk::BTN_RIGHT) && a.person.focus < n - 1) a.person.focus++;
-    if (in.pressed(pk::BTN_CROSS) && n > 0) open_item(a, a.person.items[a.person.focus]);
+    if (in.pressed(pk::BTN_CROSS) && n > 0) open_related(a, a.person.items[a.person.focus]);
 }
 
 void draw_detail(App &a) {
@@ -860,9 +980,16 @@ void draw_detail(App &a) {
         progress_bar(x, by + 86, 420, p->fraction(), 1);
         font::draw(f.regular, 22, "noch " + titles::duration_text(p->dur - p->pos), x + 436, by + 76, theme::TEXT_DIM);
     }
-    a.cast_shown = !a.det.cast.empty() && by + 110 + 46 + 154 + 60 <= 1000;
-    if (a.cast_shown) cast_row(a, x, std::max(by + 110, 724.0f), pk::SCREEN_W - 2 * x);
-    if (a.in_cast) hints({{"x", "Person anzeigen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
+    a.cast_shown = std::max(by + 110, 724.0f) + 46 + 200 <= 1010;
+    if (a.det.cast.empty()) a.lower_tab = 1;
+    if (a.cast_shown) {
+        float ly = std::max(by + 110, 724.0f);
+        lower_tabs(a, x, ly);
+        if (a.lower_tab == 0) cast_row(a, x, ly + 46, pk::SCREEN_W - 2 * x, a.in_cast);
+        else similar_row(a, x, ly + 46, pk::SCREEN_W - 2 * x, 120, a.in_cast);
+    }
+    if (a.in_cast)
+        hints({{"x", a.lower_tab == 0 ? "Person anzeigen" : "Öffnen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
     else hints({{"x", "Auswählen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
 }
 
@@ -986,21 +1113,71 @@ void draw_series(App &a) {
         hints({{"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
         return;
     }
-    // Staffel-Reiter
-    float sy = 420, sx = x;
+    // Reiter: Staffeln, dann Besetzung und Ähnliche Titel (waagerecht verschiebbar)
+    struct Pill {
+        std::string label;
+        int season, extra;
+    };
+    std::vector<Pill> pills;
     for (int i = 0; i < (int)a.seasons.size(); i++) {
         const Season &se = a.seasons[i];
-        std::string label = se.number > 0 ? "Staffel " + std::to_string(se.number) : se.name;
-        float tw = font::width(f.bold, 28, label) + 52;
-        bool on = i == a.season_focus;
-        if (sx + tw > pk::SCREEN_W - 120) break;
+        pills.push_back({se.number > 0 ? "Staffel " + std::to_string(se.number) : se.name, i, 0});
+    }
+    if (!a.det.cast.empty()) pills.push_back({"Besetzung", -1, 1});
+    pills.push_back({"Ähnliche Titel", -1, 2});
+    float sy = 420;
+    std::vector<float> pw;
+    float total = 0, fx = 0, fw = 0;
+    for (auto &pl : pills) {
+        float tw = font::width(f.bold, 28, pl.label) + 52;
+        bool on = pl.extra ? a.series_extra == pl.extra : a.series_extra == 0 && pl.season == a.season_focus;
+        if (on) fx = total, fw = tw;
+        pw.push_back(tw);
+        total += tw + 14;
+    }
+    const float strip = pk::SCREEN_W - 2 * x - 330;  // rechts steht die Folgenzahl
+    float off = std::max(0.0f, std::min(fx + fw - strip + 60, total - 14 - strip));
+    if (fx - off < 0) off = fx;
+    a.pill_scroll = approach(a.pill_scroll, off, a.dt, 14);
+    gfx::clip_push(x - 16, sy - 12, strip + 32, 82);
+    float sx = x - a.pill_scroll;
+    for (size_t i = 0; i < pills.size(); i++) {
+        const Pill &pl = pills[i];
+        float tw = pw[i];
+        bool on = pl.extra ? a.series_extra == pl.extra : a.series_extra == 0 && pl.season == a.season_focus;
         bool foc = on && !a.in_episodes && !a.fix.open;
-        gfx::rounded_rect(sx, sy, tw, 58, 29, foc ? rgb(0xffffff, 0.95f) : on ? rgb(0xffffff, 0.28f) : rgb(0xffffff, 0.08f));
-        font::draw(f.bold, 28, label, sx + tw / 2, sy + 12, foc ? rgb(0x0a2a60) : on ? theme::TEXT : theme::TEXT_DIM,
-                   font::CENTER);
-        if (foc) theme::focus_frame(sx, sy, tw, 58, 29, a.t);
+        if (sx + tw > x - 16 && sx < x + strip + 16) {
+            gfx::rounded_rect(sx, sy, tw, 58, 29,
+                              foc ? rgb(0xffffff, 0.95f) : on ? rgb(0xffffff, 0.28f) : rgb(0xffffff, 0.08f));
+            font::draw(f.bold, 28, pl.label, sx + tw / 2, sy + 12,
+                       foc ? rgb(0x0a2a60) : on ? theme::TEXT : theme::TEXT_DIM, font::CENTER);
+            if (foc) theme::focus_frame(sx, sy, tw, 58, 29, a.t);
+        }
         sx += tw + 14;
     }
+    gfx::clip_pop();
+
+    if (a.series_extra == 1) {
+        cast_row(a, x, 530, pk::SCREEN_W - 2 * x, a.in_episodes);
+        if (a.in_episodes) hints({{"x", "Person anzeigen"}, {"opt", "Zuordnung"}, {"o", "Zurück"}});
+        else hints({{"x", "Auswählen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
+        return;
+    }
+    if (a.series_extra == 2) {
+        similar_row(a, x, 520, pk::SCREEN_W - 2 * x, 190, a.in_episodes);
+        if (!a.similar.empty()) {
+            const Item &si = a.similar[std::min(a.sim_focus, (int)a.similar.size() - 1)];
+            float iy = 840;
+            std::string t = si.title() + (si.year.empty() ? "" : "  (" + si.year + ")");
+            font::draw(f.bold, 32, font::ellipsize(f.bold, 32, t, pk::SCREEN_W - 2 * x), x, iy, theme::TEXT);
+            if (!si.overview.empty())
+                font::draw_wrapped(f.regular, 24, si.overview, x, iy + 48, pk::SCREEN_W - 2 * x, theme::TEXT_DIM, 2);
+        }
+        if (a.in_episodes) hints({{"x", "Öffnen"}, {"opt", "Zuordnung"}, {"o", "Zurück"}});
+        else hints({{"x", "Auswählen"}, {"opt", "Zuordnung ändern"}, {"o", "Zurück"}});
+        return;
+    }
+
     const Season &s = a.seasons[a.season_focus];
     int watched = 0;
     for (auto &e : s.episodes)
@@ -1501,8 +1678,12 @@ bool fix_input(App &a) {
 // --- Startseite: Eingabe ----------------------------------------------------------
 
 void open_item(App &a, const Item &it) {
+    if (a.screen == HOME) a.history.clear();
     a.current = it;
     a.detail_focus = 0;
+    a.lower_tab = 0;
+    a.series_extra = 0;
+    a.in_episodes = false;
     a.in_cast = false;
     a.cast_focus = 0;
     a.cast_scroll = 0;
@@ -1968,15 +2149,21 @@ bool handle_input(App &a) {
             break;
         }
         if (in.pressed(pk::BTN_CIRCLE)) {
-            a.screen = HOME;
+            go_back(a);
             break;
         }
+        if ((in.pressed(pk::BTN_L1) || in.pressed(pk::BTN_R1)) && !a.det.cast.empty()) a.lower_tab ^= 1;
         if (a.in_cast) {
-            int n = (int)a.det.cast.size();
-            if (in.repeat(pk::BTN_LEFT) && a.cast_focus > 0) a.cast_focus--;
-            if (in.repeat(pk::BTN_RIGHT) && a.cast_focus < n - 1) a.cast_focus++;
-            if (in.pressed(pk::BTN_UP) || n == 0) a.in_cast = false;
-            else if (in.pressed(pk::BTN_CROSS)) open_person(a, a.det.cast[a.cast_focus]);
+            bool cast = a.lower_tab == 0;
+            int n = cast ? (int)a.det.cast.size() : (int)a.similar.size();
+            int &fc = cast ? a.cast_focus : a.sim_focus;
+            if (in.repeat(pk::BTN_LEFT) && fc > 0) fc--;
+            if (in.repeat(pk::BTN_RIGHT) && fc < n - 1) fc++;
+            if (in.pressed(pk::BTN_UP)) a.in_cast = false;
+            else if (in.pressed(pk::BTN_CROSS) && n > 0) {
+                if (cast) open_person(a, a.det.cast[fc]);
+                else open_related(a, a.similar[fc]);
+            }
             break;
         }
         auto b = movie_buttons(a);
@@ -1989,7 +2176,7 @@ bool handle_input(App &a) {
     case SERIES: {
         if (in.pressed(pk::BTN_CIRCLE)) {
             if (a.in_episodes) a.in_episodes = false;
-            else a.screen = HOME;
+            else go_back(a);
             break;
         }
         if (in.pressed(pk::BTN_OPTIONS)) {
@@ -1998,34 +2185,68 @@ bool handle_input(App &a) {
         }
         if (a.seasons.empty()) break;
         int ns = (int)a.seasons.size();
-        auto set_season = [&](int si) {
-            if (si < 0 || si >= ns || si == a.season_focus) return;
-            a.season_focus = si;
-            a.episode_focus = 0;
-            a.episode_scroll = 0;
-        };
-        if (in.pressed(pk::BTN_L1)) set_season(a.season_focus - 1);
-        if (in.pressed(pk::BTN_R1)) set_season(a.season_focus + 1);
-        if (!a.in_episodes) {
-            if (in.repeat(pk::BTN_LEFT)) set_season(a.season_focus - 1);
-            if (in.repeat(pk::BTN_RIGHT)) set_season(a.season_focus + 1);
-            if (in.pressed(pk::BTN_DOWN) || in.pressed(pk::BTN_CROSS)) a.in_episodes = true;
-        } else {
-            int ne = (int)a.seasons[a.season_focus].episodes.size();
-            if (in.repeat(pk::BTN_LEFT) && a.episode_focus > 0) a.episode_focus--;
-            if (in.repeat(pk::BTN_RIGHT) && a.episode_focus < ne - 1) a.episode_focus++;
-            if (in.pressed(pk::BTN_UP)) a.in_episodes = false;
-            if (in.pressed(pk::BTN_CROSS)) play_episode(a, a.season_focus, a.episode_focus, true);
-            if (in.pressed(pk::BTN_SQUARE)) play_episode(a, a.season_focus, a.episode_focus, false);
-            if (in.pressed(pk::BTN_TRIANGLE)) {
-                const Episode &e = a.seasons[a.season_focus].episodes[a.episode_focus];
-                const Progress *p = a.lib.progress_for(e.path);
-                if (p && p->watched()) {
-                    a.lib.progress.erase(e.path);
-                    a.lib.save_progress();
-                } else {
-                    a.lib.set_progress(e.path, 1, 1);
+        // Reiter: Staffeln, Besetzung (falls vorhanden), Ähnliche Titel
+        std::vector<int> extras;
+        if (!a.det.cast.empty()) extras.push_back(1);
+        extras.push_back(2);
+        int npills = ns + (int)extras.size();
+        int cur = a.season_focus;
+        for (int k = 0; k < (int)extras.size(); k++)
+            if (a.series_extra == extras[k]) cur = ns + k;
+        auto set_pill = [&](int p) {
+            if (p < 0 || p >= npills) return;
+            if (p < ns) {
+                if (a.series_extra != 0 || p != a.season_focus) {
+                    a.series_extra = 0;
+                    if (p != a.season_focus) {
+                        a.season_focus = p;
+                        a.episode_focus = 0;
+                        a.episode_scroll = 0;
+                    }
                 }
+            } else {
+                a.series_extra = extras[p - ns];
+            }
+        };
+        if (a.series_extra == 0) {
+            if (in.pressed(pk::BTN_L1) && a.season_focus > 0) set_pill(a.season_focus - 1);
+            if (in.pressed(pk::BTN_R1) && a.season_focus < ns - 1) set_pill(a.season_focus + 1);
+        }
+        if (!a.in_episodes) {
+            if (in.repeat(pk::BTN_LEFT)) set_pill(cur - 1);
+            if (in.repeat(pk::BTN_RIGHT)) set_pill(cur + 1);
+            if (in.pressed(pk::BTN_DOWN) || in.pressed(pk::BTN_CROSS)) a.in_episodes = true;
+            break;
+        }
+        if (in.pressed(pk::BTN_UP)) {
+            a.in_episodes = false;
+            break;
+        }
+        if (a.series_extra != 0) {
+            bool cast = a.series_extra == 1;
+            int n = cast ? (int)a.det.cast.size() : (int)a.similar.size();
+            int &fc = cast ? a.cast_focus : a.sim_focus;
+            if (in.repeat(pk::BTN_LEFT) && fc > 0) fc--;
+            if (in.repeat(pk::BTN_RIGHT) && fc < n - 1) fc++;
+            if (in.pressed(pk::BTN_CROSS) && n > 0) {
+                if (cast) open_person(a, a.det.cast[fc]);
+                else open_related(a, a.similar[fc]);
+            }
+            break;
+        }
+        int ne = (int)a.seasons[a.season_focus].episodes.size();
+        if (in.repeat(pk::BTN_LEFT) && a.episode_focus > 0) a.episode_focus--;
+        if (in.repeat(pk::BTN_RIGHT) && a.episode_focus < ne - 1) a.episode_focus++;
+        if (in.pressed(pk::BTN_CROSS)) play_episode(a, a.season_focus, a.episode_focus, true);
+        if (in.pressed(pk::BTN_SQUARE)) play_episode(a, a.season_focus, a.episode_focus, false);
+        if (in.pressed(pk::BTN_TRIANGLE)) {
+            const Episode &e = a.seasons[a.season_focus].episodes[a.episode_focus];
+            const Progress *p = a.lib.progress_for(e.path);
+            if (p && p->watched()) {
+                a.lib.progress.erase(e.path);
+                a.lib.save_progress();
+            } else {
+                a.lib.set_progress(e.path, 1, 1);
             }
         }
         break;

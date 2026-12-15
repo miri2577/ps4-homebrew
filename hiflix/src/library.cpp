@@ -860,9 +860,13 @@ Details parse_details(const json::Value &m, bool series) {
                         break;
                     }
     }
-    for (auto &c : m["credits"]["cast"].arr) {
-        if (d.cast.size() >= 12) break;
-        d.cast.push_back({c["name"].str(), c["character"].str(), c["profile_path"].str(), (int)c["id"].integer()});
+    // Serien: Besetzung über alle Staffeln (nach Zahl der Folgen sortiert)
+    const json::Value &agg = m["aggregate_credits"]["cast"];
+    for (auto &c : agg.arr.empty() ? m["credits"]["cast"].arr : agg.arr) {
+        if (d.cast.size() >= 16) break;
+        std::string role = c["character"].str();
+        if (role.empty() && !c["roles"].arr.empty()) role = c["roles"].arr[0]["character"].str();
+        d.cast.push_back({c["name"].str(), role, c["profile_path"].str(), (int)c["id"].integer()});
     }
     return d;
 }
@@ -886,7 +890,7 @@ void Library::details(const Item &item, std::function<void(const Details &, bool
     json::Value v;
     // Älter als 30 Tage oder ohne Personen-IDs (vor 1.13): neu holen
     if (pk::read_file(file, s) && json::parse(s, v) && pk::unix_time() - v["at"].integer() < 30 * 86400 &&
-        (v["cast"].arr.empty() || v["cast"].arr[0]["i"].integer() > 0)) {
+        v["v"].integer() >= 2) {
         details_[key] = details_from_json(v);
         done(details_[key], true);
         return;
@@ -896,7 +900,7 @@ void Library::details(const Item &item, std::function<void(const Details &, bool
     int id = item.tmdb_id;
     net::pool().post([this, c, kind, key, file, series, id, done]() {
         json::Value m;
-        std::string extra = series ? "credits,content_ratings" : "credits,release_dates";
+        std::string extra = series ? "credits,aggregate_credits,content_ratings" : "credits,release_dates";
         bool ok = tmdb_get(c.tmdb_key, "/" + kind + "/" + std::to_string(id),
                            "&language=" + c.lang + "&append_to_response=" + extra, m);
         Details d = ok ? parse_details(m, series) : Details{};
@@ -905,6 +909,7 @@ void Library::details(const Item &item, std::function<void(const Details &, bool
                 details_[key] = d;
                 json::Value v = details_to_json(d);
                 v.set("at", json::Value::number((double)pk::unix_time()));
+                v.set("v", json::Value::number(2));  // Format: Personen-IDs, Serienbesetzung gesamt
                 pk::make_dirs(pk::data_path("details"));
                 pk::write_file(file, json::write(v));
             }
@@ -1014,5 +1019,25 @@ void Library::person(int id, std::function<void(const PersonInfo &, bool)> done)
             }
         }
         jobs::post_main([done, p, ok]() { done(p, ok); });
+    });
+}
+
+void Library::related(const Item &item, std::function<void(std::vector<std::pair<bool, int>>)> done) {
+    Config c = cfg;
+    bool tv = item.series;
+    int id = item.tmdb_id;
+    net::pool().post([c, tv, id, done]() {
+        std::vector<std::pair<bool, int>> out;
+        if (id > 0)
+            for (const char *what : {"recommendations", "similar"})
+                for (int page = 1; page <= 2; page++) {
+                    json::Value m;
+                    if (!tmdb_get(c.tmdb_key, std::string(tv ? "/tv/" : "/movie/") + std::to_string(id) + "/" + what,
+                                  "&language=" + c.lang + "&page=" + std::to_string(page), m))
+                        break;
+                    for (auto &r : m["results"].arr) out.push_back({tv, (int)r["id"].integer()});
+                    if (m["total_pages"].integer() <= page) break;
+                }
+        jobs::post_main([done, out]() { done(out); });
     });
 }

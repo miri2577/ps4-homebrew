@@ -19,7 +19,7 @@ PS4_EXTRA_LIBS := -lavformat -lavcodec -lswscale -lswresample -lavutil
 TITLE       := HiFlix
 TITLE_ID    := HFLX00001
 CONTENT_ID  := IV0000-HFLX00001_00-HIFLIXPS40000000
-PKG_VERSION := 01.13
+PKG_VERSION := 01.14
 PKG_ASSETS  := $(PK)/assets/Inter-Regular.ttf $(PK)/assets/Inter-SemiBold.ttf $(PK)/assets/Inter-Bold.ttf \
                $(PK)/assets/Inter-LICENSE.txt
 
